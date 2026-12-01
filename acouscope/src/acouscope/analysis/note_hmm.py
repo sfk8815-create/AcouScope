@@ -7,19 +7,22 @@
 反量化铁律：HMM 的半音/bin 网格仅作状态索引；音符段 f0_hz 一律取段内
 原始 f0 中位数，midi 字段仅为参考，任何 bin/网格值禁止直接充当输出。
 
-模型（每音高 3 状态 + 全局 silent）：
-- 音高 bin = (midi - min_pitch) * bins_per_semitone + {0: attack, 1: stable,
-  2: inter}；音高范围由输入有声音符裁剪至 [35, 35+n_semi)，n_semi 上限 64
-  （PLACEHOLDER：上限取值待实测标定，超界音高帧按边界裁剪，不扩展状态空间）；
+模型（每音高位置 3 状态 + 全局 silent）：
+- 音高位置：缺省为十二平均律整半音（整数 MIDI）；构造时给 ``grid_cents``（相对 A4
+  的绝对音分）则位置取该网格点（v0.99.20261124 并入，原 ``note_hmm_grid`` 模块已剔除）。
+  状态 = 位置序号 * bins_per_semitone + {0: attack, 1: stable, 2: inter}（参数名沿用，
+  实为每位置 3 个子态）；位置范围由输入有声音高裁剪，自 min_pitch_midi＝35 起，跨度上限
+  64 半音（PLACEHOLDER：上限取值待实测标定，超界音高帧按边界裁剪，不扩展状态空间）；
   silent 为单一全局态。
-- 观测：voiced 帧按 f0→midi→bin 位置高斯打分（sigma = 0.8 半音），稳定态
-  权重最高、起音/音间次之；有声总概率 = yin_trust * conf * prior_pitched_prob
-  （截断至 [0,1]），其余归 silent；unvoiced/NaN/非正 f0 帧为 silent。
-- 转移（log 域 numpy 构造）：帧内同音高 bin 邻域走高斯核（sigma 0.8 半音，
-  稳定态自环 p_stable_selftrans = 0.99）；跨音高仅半音距 ∈ [min_semitone_distance,
-  max_jump_semitones]（= [0.5, 13] 半音/帧上限）的 bin 可达，且 |Δbin| <=
-  3 * max_jump_semitones；静音自环 p_silent_selftrans = 0.9999，静音⇄音高
-  走 (1 - 0.9999) 质量加权。
+- 观测：voiced 帧按帧音高与各位置中心的实际半音差高斯打分（sigma = 0.8 半音，截断
+  3 半音），稳定态权重最高、起音/音间次之；有声总概率 = yin_trust * conf *
+  prior_pitched_prob（截断至 [0,1]），其余归 silent；unvoiced/NaN/非正 f0 帧为 silent。
+- 转移（log 域 numpy 构造）：同位置内 3 子态走高斯核（稳定态自环 p_stable_selftrans
+  = 0.99）；跨位置**仅**实际半音差 ∈ [min_semitone_distance, max_jump_semitones]
+  （= [0.5, 13] 半音，即 50—1300 音分）可达，权重 1 − 距离/(max_jump + 1)，其余跨位置
+  转移为 −inf；静音自环 p_silent_selftrans = 0.9999，静音⇄音高走 (1 - 0.9999) 质量加权。
+  v0.99.20261124 修正（设计规格 10-24）：此前子矩阵以 0 初始化（跳进条件外的转移不受罚），
+  且距离按位置序号差 ÷ 3 计算（实际可达 1.5—39 半音）。
 - 解码：log 域 max-product Viterbi（全序列，转移/观测矩阵均向量化构造）+
   回溯取段：稳定/起音连续运行构段，音间/静音收束；时长 < min_dur_s 丢弃；
   f0_hz = 段内原始 f0 中位数、conf = 段内原始 conf 中位数、midi 由中位数
@@ -212,8 +215,58 @@ class NoteSegment:
 class NoteHMM:
     """MonoNote 三态（attack/stable/inter）+ 全局 silent 的音符分段 HMM。"""
 
-    def __init__(self, params: dict | None = None):
+    def __init__(self, params: dict | None = None, grid_cents=None):
+        """``grid_cents``：音高位置网格（相对 A4 的绝对音分）；``None`` = 十二平均律整半音。"""
         self.p = copy.deepcopy(NOTE_HMM_PARAMS) if params is None else dict(params)
+        if grid_cents is None:
+            self.grid_midi = None
+        else:
+            g = np.asarray(grid_cents, dtype=float).reshape(-1)
+            if g.size == 0 or not np.all(np.isfinite(g)):
+                raise ValueError("grid_cents 须为非空有限数组")
+            self.grid_midi = 69.0 + np.unique(g) / 100.0
+        #: 当前输入的位置坐标（相对最低位置的半音数；_frame_inits 填写）
+        self._rel: np.ndarray | None = None
+
+    # ------------------------------------------------------------------
+    def _position_range(self, vmin: float, vmax: float) -> np.ndarray:
+        """有声音高范围 → 位置（MIDI 浮点，升序）。
+
+        缺省网格：lo = max(min_pitch_midi, floor(vmin))，hi = min(min_pitch_midi + 64,
+        ceil(vmax) + 1)，hi ≥ lo + 1，位置 = lo … hi − 1（与 v0.99 逐项相同）。
+        给定网格：最低位置 = max(≥ min_pitch_midi 的最小网格点, ≤ vmin 的最大网格点)；
+        最高位置 = min(≤ min_pitch_midi + 63 的最大网格点, ≥ vmax 的最小网格点)，且不低于
+        最低位置（第九节 2026-11-24 07:45 条①）。
+        """
+        min_midi = int(self.p["min_pitch_midi"])
+        if self.grid_midi is None:
+            lo = max(min_midi, int(np.floor(vmin)))
+            hi = min(min_midi + _N_SEMI_CAP, int(np.ceil(vmax)) + 1)
+            hi = max(hi, lo + 1)
+            return np.arange(lo, hi, dtype=float)
+        G = self.grid_midi
+        above = G[G >= float(min_midi)]
+        if above.size == 0:
+            raise ValueError("音高网格中无 ≥ min_pitch_midi 的位置")
+        lo_g = float(above.min())
+        floor_pts = G[G <= vmin]
+        if floor_pts.size:
+            lo_g = max(lo_g, float(floor_pts.max()))
+        ceil_pts = G[G >= vmax]
+        last_g = float(ceil_pts.min()) if ceil_pts.size else float(G.max())
+        cap_pts = G[G <= float(min_midi + _N_SEMI_CAP - 1)]
+        if cap_pts.size:
+            last_g = min(last_g, float(cap_pts.max()))
+        last_g = max(last_g, lo_g)
+        return G[(G >= lo_g) & (G <= last_g)]
+
+    def _positions(self, n_semi: int) -> np.ndarray:
+        """位置坐标（相对最低位置的半音数）；缺省网格未经 _frame_inits 时取 0…n−1。"""
+        if self._rel is not None and self._rel.size == int(n_semi):
+            return self._rel
+        if self.grid_midi is None:
+            return np.arange(int(n_semi), dtype=float)
+        raise ValueError("给定网格时须先调用 _frame_inits")
 
     # ------------------------------------------------------------------
     def _frame_inits(self, times, f0_hz, conf):
@@ -223,21 +276,18 @@ class NoteHMM:
         cv = np.ones_like(f0) if conf is None else np.asarray(conf, dtype=float)
         voiced = np.isfinite(f0) & (f0 > 0)
         n = f0.size
-        min_midi = int(self.p["min_pitch_midi"])
-
         x = np.full(n, np.nan)
-        lo, hi = min_midi, min_midi
-        if voiced.any():
-            midi_all = hz_to_midi(np.where(voiced, f0, 440.0))
-            lo = max(min_midi, int(np.floor(midi_all[voiced].min())))
-            hi = min(
-                min_midi + _N_SEMI_CAP,
-                int(np.ceil(midi_all[voiced].max())) + 1,
-            )
-            hi = max(hi, lo + 1)
-            # 超界音高帧按边界裁剪（状态空间不扩展）
-            x = np.clip(hz_to_midi(f0), float(lo), float(hi)) - float(lo)
-        return t, f0, cv, voiced, lo, hi, x
+        self._rel = np.zeros(0, dtype=float)
+        if not voiced.any():
+            return t, f0, cv, voiced, 0, 0, x
+        midi_all = hz_to_midi(np.where(voiced, f0, 440.0))
+        pos = self._position_range(float(midi_all[voiced].min()), float(midi_all[voiced].max()))
+        lo_m, last_m = float(pos[0]), float(pos[-1])
+        self._rel = pos - lo_m
+        # 超界音高帧按边界裁剪（状态空间不扩展）；上界 = 最高位置 + 1 半音（v0.99 同式）
+        x = np.clip(hz_to_midi(f0), lo_m, last_m + 1.0) - lo_m
+        # 返回位置序号区间 [0, 位置数)：segment() 以 hi − lo 为位置数
+        return t, f0, cv, voiced, 0, int(pos.size), x
 
     # ------------------------------------------------------------------
     def _obs_components(self):
@@ -273,13 +323,13 @@ class NoteHMM:
         dst_bin = intra_states // bps
         dst_st = intra_states % bps
         same = (src_bin[:, None] == dst_bin[None, :])
-        # 跨音高：半音距 ∈ [min_dist, max_jump]
-        dist_semi = np.abs(src_bin[:, None] - dst_bin[None, :]).astype(float) / float(bps)
+        # 跨音高：两位置中心的实际半音差 ∈ [min_dist, max_jump]（10-24 修正：不再 ÷ bps）
+        pos = self._positions(n_semi)
+        dist_semi = np.abs(pos[src_bin][:, None] - pos[dst_bin][None, :])
         jump_mask = (
             (src_bin[:, None] != dst_bin[None, :])
             & (dist_semi >= min_dist)
             & (dist_semi <= float(max_jump))
-            & (np.abs(src_bin[:, None] - dst_bin[None, :]) <= max_jump * bps)
         )
 
         def gauss(d_semi):
@@ -290,7 +340,8 @@ class NoteHMM:
         jump_log_pref = np.log(np.clip(1.0 - p_st, 1e-300, None))
         intra_log_pref = np.log(np.clip(1.0 - p_st, 1e-300, None))
 
-        m = np.zeros((n_semi * bps, n_semi * bps))
+        # 10-24 修正：未赋值的跨位置条目为 −inf（此前以 0 初始化 = 不受罚）
+        m = np.full((n_semi * bps, n_semi * bps), -np.inf)
         m[same] = intra_log_pref + np.log(np.clip(intra_w[same], 1e-300, None))
         # 稳定态自环取 p_stable_selftrans（T-803c：缺此自环时长序列全量判 silent）
         for bi in range(n_semi):
@@ -327,7 +378,7 @@ class NoteHMM:
             obs[-1] = 0.0  # log(1)
             return obs
         sigma = float(self.p["sigma_yin_pitch_stable"])
-        bin_pos = np.arange(n_semi, dtype=float)
+        bin_pos = self._positions(n_semi)
         d = np.abs(bin_pos - float(x[tt]))
         g = np.where(d <= 3.0, -0.5 * (d / sigma) ** 2, -np.inf)
         if np.all(np.isneginf(g)):

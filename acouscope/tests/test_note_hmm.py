@@ -325,7 +325,8 @@ def test_head_tail_deviation_hand_calc():
 def test_head_tail_short_segment_and_legacy_roundtrip():
     """B3-01 2A②：短段窗口退化不为 None；simple 分支未接保持 None；旧文件缺键 None。
 
-    夹具：静音 2 帧 + [430Hz, 450Hz]（min_dur_s=0.0）→ 2 个单帧段；窗口退化
+    夹具：静音 2 帧 + [440Hz×2] + 静音 2 帧 + [330Hz×2] + 静音 2 帧（min_dur_s=0.0）
+    → 2 个两帧短段（设计规格 10-26）；窗口退化
     到全段 ⇒ 偏离约 0 且非 None（证明窗口口径不依赖 stable run）。
     simple 分支未接窗口口径 ⇒ 两字段保持 None（口径一致：无段内状态不填）。
     旧工程文件（notes 无该两键）from_dict 落 None 且不抛，未知键忽略。
@@ -333,7 +334,7 @@ def test_head_tail_short_segment_and_legacy_roundtrip():
     from acouscope.analysis.pitch_grid import PitchGridModel
 
     gap = np.full(2, np.nan)
-    f0 = np.concatenate([gap, np.asarray([430.0, 450.0])])
+    f0 = np.concatenate([gap, np.full(2, 440.0), gap, np.full(2, 330.0), gap])
     segs = NoteHMM().segment(np.arange(f0.size) * DT, f0, min_dur_s=0.0)
     assert len(segs) == 2, f"应 2 段，实得 {len(segs)}"
     for seg in segs:

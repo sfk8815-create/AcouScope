@@ -258,15 +258,23 @@ def template_record(spec: str, *, recording_id: str = "") -> dict:
     return block
 
 
-def _build_model(times, f0, conf, *, segmenter: str, tuning, ref_mode: str):
-    """分段建模；``ref_mode`` 只作**口径标注**（写进模型供段行报出），不改分段逻辑。"""
-    model = build_pitch_grid(times, f0, conf, segmenter=segmenter, tuning=tuning)
+def _build_model(times, f0, conf, *, segmenter: str, tuning, ref_mode: str,
+                 glide_attach: Mapping | None = None, hmm_grid_cents=None):
+    """分段建模；``ref_mode`` 只作**口径标注**（写进模型供段行报出），不改分段逻辑。
+
+    ``glide_attach``：滑音腔头回挂参数表（规格 10-18）；``None`` = 不回挂。
+    ``hmm_grid_cents``：NoteHMM 音高位置网格（规格 10-24）；``None`` = 十二平均律整半音。
+    """
+    model = build_pitch_grid(times, f0, conf, segmenter=segmenter, tuning=tuning,
+                             glide_attach=None if glide_attach is None else dict(glide_attach),
+                             hmm_grid_cents=hmm_grid_cents)
     model.ref_mode = str(ref_mode)
     return model
 
 
 def _attach_turns(rows, model, f0, *, smooth_k: int, min_thr: float,
-                  window_stats: Mapping | None = None) -> list[dict]:
+                  window_stats: Mapping | None = None,
+                  turns_counter: str = "v0.99") -> list[dict]:
     """给段行挂往复度读数（``repeat_degree_v2`` fixed 口径；同源同段）。
 
     同时挂**段级分母与钳位面**（W-4／W-6 用，均为同段同帧的原始读数，不改判定）：
@@ -279,7 +287,8 @@ def _attach_turns(rows, model, f0, *, smooth_k: int, min_thr: float,
     - ``output_at_grid_min_frames``：段内解码落在最低格的帧数。
     """
     osc = {r["segment_id"]: r for r in repeat_degree_v2(
-        model, f0, mode="fixed", smooth_k=int(smooth_k), min_thr=float(min_thr)
+        model, f0, mode="fixed", smooth_k=int(smooth_k), min_thr=float(min_thr),
+        counter=str(turns_counter),
     )}
     notes = list(getattr(model, "notes", ()) or ())
     cand_mask = None if window_stats is None else window_stats.get("_cand_below_mask")
@@ -443,6 +452,9 @@ def _command_line(
     tonic_window_s: float,
     figure_out=None,
     figure_stem: str = "figure_b",
+    qiang_layer: Sequence[str] | None = None,
+    turns_counter: str = "v0.99",
+    glide_attach: str = "off",
 ) -> str:
     """生成命令（溯源面必备项）：可由人直接照抄复跑的那一行。
 
@@ -475,6 +487,12 @@ def _command_line(
     if figure_out is not None:
         parts.append(f"--figure-out {figure_out}")
         parts.append(f"--figure-stem {figure_stem}")
+    if qiang_layer:
+        parts.append(f"--qiang-layer {','.join(qiang_layer)}")
+    if str(turns_counter) != "v0.99":
+        parts.append(f"--turns-counter {turns_counter}")
+    if str(glide_attach) != "off":
+        parts.append(f"--glide-attach {glide_attach}")
     return " ".join(parts)
 
 
@@ -500,6 +518,9 @@ def analyze_case(
     run_id_: str | None = None,
     tonic_window_s: float = 30.0,
     on_window: Callable[[int, int, float], None] | None = None,
+    qiang_layer: Sequence[str] | None = None,
+    turns_counter: str = "v0.99",
+    glide_attach: str = "off",
 ) -> dict:
     """单条录音 → 段行 ＋ 三型分布 ＋ τ 扫描（τ 由平台声明，分段快照随件）。
 
@@ -513,8 +534,28 @@ def analyze_case(
 
     ``on_window``：每窗处理完回调 ``on_window(第几窗, 总窗数, 该窗起点秒)``，
     供调用方做确定式进度；不传即不上报（语义不变）。
+
+    ``qiang_layer``（v1.0 L2 音腔段，默认 ``None``）：组合键清单，如
+    ``["onset.f0.next"]``（见 :func:`parse_qiang_layer`）。给出时另算 L2 段行与其 τ 扫描，
+    放在返回值 ``"qiang"`` 键；**L1 段行、分布、扫描与不给时逐字节相同**（L2 只读 L1
+    模型与窗内 F0，不回写）。``None`` ⇒ 不做任何额外计算，返回值不含 ``"qiang"`` 键。
+
+    ``turns_counter``（10-13）：往复度反转计数器版本，L1 与 L2 同用；默认 ``"v0.99"``
+    （历史读数），``"symmetric"`` 修正首段上行少计 1 次。
     """
     import soundfile as sf
+
+    from .cavity_type import TURNS_COUNTERS
+
+    if str(turns_counter) not in TURNS_COUNTERS:
+        raise ValueError(f"turns_counter 须为 {TURNS_COUNTERS}，得到 {turns_counter!r}")
+    from .glide_attach import glide_attach_params
+
+    ga_params = glide_attach_params(str(glide_attach))  # 非法值在此报错
+
+    qiang_combos = parse_qiang_layer(qiang_layer)
+    qiang_rows_by_mode: dict[str, dict[str, list[dict]]] = {}
+    n_onsets = 0
 
     modes = [str(mode) for mode in ref_modes]
     taus = list(tau_values)
@@ -575,16 +616,31 @@ def analyze_case(
             }
         )
         _accumulate_grid_stats(grid_acc, wstats, times=tr.times)
+        window_onsets: list = []
+        if qiang_combos:
+            from .onset import detect_onsets
+
+            window_onsets = detect_onsets(sig, sr)
+            n_onsets += len(window_onsets)
         for mode in modes:
             shift = 0.0 if mode == REF_ABSOLUTE else total_offset
             f0_in = f0 * 2.0 ** (-shift / 1200.0)
             model = _build_model(tr.times, f0_in, conf, segmenter=segmenter, tuning=tuning,
-                                 ref_mode=mode)
+                                 ref_mode=mode, glide_attach=ga_params)
             rows = window_segment_rows(model, window_start_s=offset_s, ref_mode=mode)
             rows_by_mode[mode].extend(
                 _attach_turns(rows, model, f0_in, smooth_k=smooth_k, min_thr=min_thr,
-                              window_stats=wstats)
+                              window_stats=wstats, turns_counter=turns_counter)
             )
+            if qiang_combos:
+                per_combo = _window_qiang_rows(
+                    model, tr.times, f0_in, conf, window_onsets, wstats, rows,
+                    offset_s=offset_s, combos=qiang_combos, ref_mode=mode,
+                    smooth_k=smooth_k, min_thr=min_thr, turns_counter=turns_counter,
+                )
+                bucket = qiang_rows_by_mode.setdefault(mode, {})
+                for key, items in per_combo.items():
+                    bucket.setdefault(key, []).extend(items)
         if on_window is not None:
             on_window(index, window_count, round(offset_s, 3))
 
@@ -626,7 +682,7 @@ def analyze_case(
         pairing["n_main_tone"] = int(len(rows_by_mode[REF_MAIN_TONE]))
         pairing["overlap_ratio"] = float(overlap_ratio)
 
-    return {
+    result = {
         "recording_id": str(case.recording_id),
         "label": case.title(),
         "audio": {
@@ -656,6 +712,200 @@ def analyze_case(
             "template": template_record(str(template), recording_id=str(case.recording_id)),
         },
     }
+    if qiang_combos:
+        q_rows = {
+            mode: {key: list(qiang_rows_by_mode.get(mode, {}).get(key, [])) for key in qiang_combos}
+            for mode in modes
+        }
+        q_sweeps = {
+            mode: {
+                key: tau_sweep_payload(
+                    q_rows[mode][key], tau_values=taus, recording_id=case.recording_id,
+                    ref_mode=mode,
+                    segment_source={**seg_src, "layer": "L2", "qiang_combo": key},
+                    run_id_=run_id_,
+                )
+                for key in qiang_combos
+            }
+            for mode in modes
+        }
+        result["qiang"] = {
+            "combos": list(qiang_combos),
+            "n_onsets": int(n_onsets),
+            "rows": q_rows,
+            "sweeps": q_sweeps,
+        }
+    return result
+
+
+# ---------------------------------------------------------------------------
+# L2 音腔段接线（v1.0 分段设计规格 10-5、10-8；默认不启用）
+# ---------------------------------------------------------------------------
+
+#: 需加窗起点、换成全曲时间的 L2 字段（时长字段不加）
+_QIANG_TIME_KEYS: tuple[str, ...] = (
+    "start_s", "end_s", "head_start_s", "head_end_s",
+    "core_start_s", "core_end_s", "tail_start_s", "tail_end_s",
+)
+
+#: L2 段行 CSV 列序（定死）
+QIANG_CSV_FIELDS: tuple[str, ...] = (
+    "segment_id", "combo", "ref_mode", "start_s", "end_s",
+    "head_start_s", "head_end_s", "core_start_s", "core_end_s", "tail_start_s", "tail_end_s",
+    "head_dur_s", "tail_dur_s", "f0_hz", "head_deviation_cents", "tail_deviation_cents",
+    "direction_cents", "n_valid_frames", "frames_total", "turns", "turns_valid", "pp_cents",
+    "rate_hz", "turns_all", "periodic_core", "periodic_ratio", "n_cores_in_interval",
+    "intra_onset_split", "clamped_candidate_frames", "output_at_grid_min_frames", "conf",
+    "onset_kind", "window_edge", "window_start_s", "l1_segment_ids",
+)
+
+
+def parse_qiang_layer(spec) -> list[str]:
+    """``--qiang-layer`` 规格 → 组合键清单（去重保序）。``None``／空串 ⇒ 空清单（不启用）。
+
+    接受：``"main"``（主档 ``onset.f0.next``）、``"all"``（8 个组合）、逗号分隔的组合键
+    ``<boundary>.<core>.<attach>``，或上述元素的序列。非法键在任何重计算之前报错。
+    """
+    if spec is None:
+        return []
+    from .qiang_layer import ATTACHES, BOUNDARIES, CORES, MAIN_COMBO, combo_key
+
+    items = [s for s in (spec.split(",") if isinstance(spec, str) else list(spec))]
+    items = [str(s).strip() for s in items if str(s).strip()]
+    if isinstance(spec, str) and not items:
+        return []
+    if not items:
+        raise ValueError("qiang_layer 不得为空清单（不启用请传 None）")
+    out: list[str] = []
+    for item in items:
+        if item == "main":
+            keys = [combo_key(*MAIN_COMBO)]
+        elif item == "all":
+            keys = [combo_key(b, c, a) for b in BOUNDARIES for c in CORES for a in ATTACHES]
+        else:
+            parts = item.split(".")
+            if (len(parts) != 3 or parts[0] not in BOUNDARIES or parts[1] not in CORES
+                    or parts[2] not in ATTACHES):
+                raise ValueError(
+                    f"qiang_layer 组合键非法：{item!r}；格式 <boundary>.<core>.<attach>，"
+                    f"boundary∈{BOUNDARIES}，core∈{CORES}，attach∈{ATTACHES}，或 main／all"
+                )
+            keys = [item]
+        for key in keys:
+            if key not in out:
+                out.append(key)
+    return out
+
+
+def qiang_config_block(combos: Sequence[str]) -> dict:
+    """L2 口径面：进 ``run_descriptor['config']['qiang_layer']``，即进 ``run_id``。
+
+    含组合键、主档键、L2 参数快照与起音检测参数；任一参数改动 ⇒ ``run_id`` 必变。
+    """
+    from .onset import ONSET_PARAMS_V1
+    from .qiang_layer import MAIN_COMBO, QIANG_PARAMS_V1, combo_key
+
+    params = {k: (list(v) if isinstance(v, tuple) else v) for k, v in QIANG_PARAMS_V1.items()}
+    return {
+        "combos": list(combos),
+        "main_combo": combo_key(*MAIN_COMBO),
+        "params": params,
+        "onset_params": dict(ONSET_PARAMS_V1),
+    }
+
+
+def _window_qiang_rows(model, times, f0, conf, onsets, window_stats, l1_rows, *,
+                       offset_s: float, combos: Sequence[str], ref_mode: str,
+                       smooth_k: int, min_thr: float,
+                       turns_counter: str = "v0.99") -> dict[str, list[dict]]:
+    """一个窗的 L2 段行（各组合）：窗内构造，再把时间字段加窗起点换成全曲时间。
+
+    低频不可靠两面（候选低于网格下界、输出落最低格）与 L1 同源，分别计入核内帧数。
+    ``l1_segment_ids`` 由窗内 id 换成 L1 段行的全曲 id。往复度参数与 L1 同值。
+    """
+    from .qiang_layer import build_qiang_segments, qiang_rows
+
+    t = np.asarray(times, dtype=float)
+    n = t.size
+
+    def _mask(key):
+        raw = None if window_stats is None else window_stats.get(key)
+        return None if raw is None or len(raw) != n else np.asarray(raw, dtype=bool)
+
+    local_to_global = {
+        str(r.get("segment_id_local", r["segment_id"])): str(r["segment_id"]) for r in l1_rows
+    }
+    notes = list(getattr(model, "notes", ()) or ())
+    off = float(offset_s)
+    out: dict[str, list[dict]] = {}
+    for key in combos:
+        boundary, core, attach = key.split(".")
+        segs = build_qiang_segments(
+            t, f0, notes, boundary=boundary, core=core, attach=attach, onsets=onsets,
+            conf=conf, cand_below_mask=_mask("_cand_below_mask"),
+            out_min_mask=_mask("_output_at_grid_min_mask"),
+            params={"smooth_k": int(smooth_k), "min_thr": float(min_thr),
+                    "turns_counter": str(turns_counter)},
+        )
+        items: list[dict] = []
+        for row in qiang_rows(segs):
+            row["segment_id_local"] = row["segment_id"]
+            for tk in _QIANG_TIME_KEYS:
+                if row.get(tk) is not None:
+                    row[tk] = float(row[tk]) + off
+            row["segment_id"] = f"{row['start_s']:.3f}-{row['end_s']:.3f}"
+            row["qiang_id"] = row["segment_id"]
+            row["l1_segment_ids"] = [local_to_global.get(str(x), str(x)) for x in row["l1_segment_ids"]]
+            row["window_start_s"] = round(off, 3)
+            row["ref_mode"] = str(ref_mode)
+            items.append(row)
+        out[key] = items
+    return out
+
+
+def _qiang_csv_rows(rows) -> list[dict]:
+    out = []
+    for r in rows:
+        item = {k: r.get(k) for k in QIANG_CSV_FIELDS}
+        item["l1_segment_ids"] = "|".join(r.get("l1_segment_ids") or [])
+        out.append(item)
+    return out
+
+
+def code_version() -> dict:
+    """代码版本面（溯源用，**不进 run_id**）：git 提交号 ＋ 工作区改动的内容哈希。
+
+    改动哈希 = sha256(按路径排序、以 NUL 分隔的"路径 ＋ 文件字节"串)，覆盖 ``src/`` 下
+    已修改与未跟踪的文件；取不到 git 时各字段为 ``None``（不报错，如打包版）。
+    """
+    import subprocess
+
+    root = Path(__file__).resolve().parents[3]
+    info: dict = {"git_commit": None, "dirty_files": None, "dirty_sha256": None}
+    try:
+        head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
+                              capture_output=True, text=True, timeout=10, check=True)
+        info["git_commit"] = head.stdout.strip() or None
+        top = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+                             capture_output=True, text=True, timeout=10, check=True)
+        top_dir = Path(top.stdout.strip())
+        # porcelain 路径恒相对仓库顶层（不是本项目目录）
+        st = subprocess.run(["git", "-C", str(root), "status", "--porcelain",
+                             "--untracked-files=all", "--", "src"],
+                            capture_output=True, text=True, timeout=10, check=True)
+        paths = sorted({line[3:].strip() for line in st.stdout.splitlines() if len(line) > 3})
+        digest = hashlib.sha256()
+        files = []
+        for rel in paths:
+            p = top_dir / rel
+            if p.is_file():
+                digest.update(rel.encode("utf-8") + b"\0" + p.read_bytes() + b"\0")
+                files.append(rel)
+        info["dirty_files"] = files
+        info["dirty_sha256"] = digest.hexdigest() if files else None
+    except Exception:  # noqa: BLE001 — 无 git 或非仓库：如实留空
+        pass
+    return info
 
 
 # ---------------------------------------------------------------------------
@@ -890,6 +1140,68 @@ def reconcile(results: Sequence[Mapping], *, tau_cents: float | None = None,
     }
 
 
+def _export_qiang(out, results, *, modes, combos, rid, taus, main_band, reads_tau,
+                  tau_provenance, qcfg, provenance) -> None:
+    """L2 件落盘（与 L1 同一套平台机制：计数、分布双档、τ 扫描；同 run_id、同溯源面）。"""
+    summary = []
+    for result in results:
+        rkey = str(result["recording_id"])
+        q = result["qiang"]
+        crit = int(result["extras"]["criterion_window_frames"])
+        counts: dict[str, dict] = {}
+        for mode in modes:
+            counts[mode] = {}
+            for key in combos:
+                rows = q["rows"][mode][key]
+                stem = f"qiang_rows.{rkey}.{mode}.{key}"
+                export_rows_csv(out / f"{stem}.csv", _qiang_csv_rows(rows))
+                export_json(out / f"{stem}.json", {
+                    "format": "acouscope-qiang-rows", "version": 1, "run_id": rid,
+                    "例": result["label"], "recording_id": rkey, "ref_mode": mode,
+                    "layer": "L2", "combo": key, "qiang_layer": qcfg,
+                    "rows": rows, "provenance": provenance(rkey),
+                })
+                export_json(out / f"qiang_tau_sweep.{rkey}.{mode}.{key}.json",
+                            {**q["sweeps"][mode][key], "layer": "L2", "combo": key,
+                             "provenance": provenance(rkey)})
+                counts[mode][key] = counts_by_tau(
+                    rows, tau_values=taus, mode=mode, criterion_window_frames=crit,
+                )
+                seg_src = {**result["distributions"][mode]["segment_source"],
+                           "layer": "L2", "qiang_combo": key}
+                bands = [(TAU_BAND_CONTROL, "platform_placeholder:TAU_CENTS_PLACEHOLDER")]
+                if main_band:
+                    bands.append((TAU_BAND_MAIN, tau_provenance or "cli:--tau-analysis"))
+                for band, prov_text in bands:
+                    suffix = "" if band == TAU_BAND_CONTROL else ".tau_analysis"
+                    export_json(
+                        out / f"qiang_type_distribution{suffix}.{rkey}.{mode}.{key}.json",
+                        distribution_payload(
+                            rows, recording_id=rkey, ref_mode=mode, segment_source=seg_src,
+                            run_id_=rid, tau_band=band, tau_analysis=reads_tau,
+                            tau_provenance=prov_text, criterion_window_frames=crit,
+                            provenance=provenance(rkey),
+                        ),
+                    )
+                summary.append({
+                    "例": result["label"], "recording_id": rkey, "ref_mode": mode, "combo": key,
+                    "n_segments": len(rows),
+                    "n_window_edge": sum(1 for r in rows if r.get("window_edge")),
+                    "n_coreless": sum(1 for r in rows if r.get("core_start_s") is None),
+                })
+        export_json(out / f"qiang_counts_by_tau.{rkey}.json", {
+            "format": "acouscope-qiang-counts-by-tau", "version": 1, "run_id": rid,
+            "例": result["label"], "recording_id": rkey, "layer": "L2",
+            "by_ref_mode": counts, "provenance": provenance(rkey),
+        })
+    export_json(out / "qiang_summary.json", {
+        "format": "acouscope-qiang-summary", "version": 1, "run_id": rid,
+        "qiang_layer": qcfg,
+        "n_onsets": {str(r["recording_id"]): int(r["qiang"]["n_onsets"]) for r in results},
+        "per_recording": summary, "provenance": provenance(),
+    })
+
+
 def run_batch(
     cases: Sequence[RecordingCase],
     *,
@@ -914,6 +1226,9 @@ def run_batch(
     cases_source: str = "",
     on_progress: Callable[[str, float], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
+    qiang_layer: Sequence[str] | str | None = None,
+    turns_counter: str = "v0.99",
+    glide_attach: str = "off",
 ) -> dict:
     """一次批量运行：跑全部录音 → 落盘读数件／图件分面数据 → 可选出图。
 
@@ -940,7 +1255,23 @@ def run_batch(
     **长任务友好**（GUI 用）：``on_progress(stage, value)`` 按「窗」粒度上报确定式
     进度；``should_cancel()`` 为协作式取消探针，为真即在**窗边界**抛
     :class:`ReadoutCancelled` —— 半途不落盘，故目录中不留半成品。
+
+    ``qiang_layer``（v1.0 L2，默认 ``None``）：组合键（见 :func:`parse_qiang_layer`）。
+    给出时口径面 ``config["qiang_layer"]`` 进 ``run_id``，另出 ``qiang_*`` 件（段行、各 τ 档
+    计数、分布双档、τ 扫描、汇总）；L1 全部件与不给时逐项同值（只有 run_id／溯源面随之变）。
+    ``None`` ⇒ 配置块不含该键，``run_id`` 与历史运行一致。
+    每次运行另写 ``code_version.json``（git 提交号与工作区改动哈希；不进 ``run_id``）。
+    ``turns_counter``（10-13）：非默认值时登记为 ``config["turns_counter"]``（进 run_id）；
+    默认 ``"v0.99"`` 时配置块不含该键，历史运行的 run_id 不变。
     """
+    from .cavity_type import TURNS_COUNTERS
+
+    if str(turns_counter) not in TURNS_COUNTERS:
+        raise ValueError(f"turns_counter 须为 {TURNS_COUNTERS}，得到 {turns_counter!r}")
+    from .glide_attach import glide_attach_params
+
+    ga_params = glide_attach_params(str(glide_attach))
+    qiang_combos = parse_qiang_layer(qiang_layer)
     modes = [str(mode) for mode in ref_modes]
     taus = list(tau_values)
     out = Path(out_dir)
@@ -1025,6 +1356,12 @@ def run_batch(
         ],
         reference=get_reference_status(),
     )
+    if str(turns_counter) != "v0.99":
+        cfg["turns_counter"] = str(turns_counter)
+    if ga_params is not None:
+        cfg["glide_attach"] = {"mode": str(glide_attach), "params": dict(ga_params)}
+    if qiang_combos:
+        cfg["qiang_layer"] = qiang_config_block(qiang_combos)
     descriptor = run_descriptor(inputs=inputs, segment_source=base_source,
                                 tau_values=taus, ref_modes=modes, config=cfg)
     rid = compute_run_id(descriptor)
@@ -1035,7 +1372,8 @@ def run_batch(
         template=template, tau_values=taus, tau_analysis=tau_analysis,
         overlap_ratio=overlap_ratio, smooth_k=smooth_k, min_thr=min_thr,
         tonic_window_s=tonic_window_s, figure_out=figure_out,
-        figure_stem=figure_stem,
+        figure_stem=figure_stem, qiang_layer=qiang_combos or None,
+        turns_counter=turns_counter, glide_attach=glide_attach,
     )
     main_band = tau_analysis is not None
     reads_tau = float(tau_analysis) if main_band else None
@@ -1086,6 +1424,9 @@ def run_batch(
                 run_id_=rid,
                 tonic_window_s=tonic_window_s,
                 on_window=_window_tick,
+                qiang_layer=qiang_combos or None,
+                turns_counter=turns_counter,
+                glide_attach=glide_attach,
             )
         )
         done += int(n_windows)
@@ -1093,6 +1434,11 @@ def run_batch(
     _cancel_point()
 
     export_json(out / "run_descriptor.json", descriptor)
+    export_json(out / "code_version.json", {
+        "format": "acouscope-code-version", "version": 1, "run_id": rid,
+        "note": "代码版本只作溯源，不进 run_id（run_id 由输入 × 参数 × 口径定址）",
+        **code_version(),
+    })
 
     # ---- W-4：三栏并行布尔＋不可判单列（先算，六分母量供全件的溯源面复用）----
     three_by_rid: dict[str, dict] = {}
@@ -1459,6 +1805,12 @@ def run_batch(
         export_rows_csv(
             out / "type_distribution.tau_analysis.csv",
             _payload_rows(main_payloads_by_mode, results, tau_band=TAU_BAND_MAIN),
+        )
+    if qiang_combos:
+        _export_qiang(
+            out, results, modes=modes, combos=qiang_combos, rid=rid, taus=taus,
+            main_band=main_band, reads_tau=reads_tau, tau_provenance=tau_provenance,
+            qcfg=cfg["qiang_layer"], provenance=_prov,
         )
     export_json(out / "reconciliation.json", {
         **reconcile(results), "tau_band": TAU_BAND_CONTROL,
@@ -1973,6 +2325,13 @@ def main(argv=None) -> int:
                     help="主音拟合取数窗（秒）；平台标准口径 0–30 s（约定 #32）")
     ap.add_argument("--smooth-k", type=int, default=5)
     ap.add_argument("--min-thr", type=float, default=10.0)
+    ap.add_argument("--qiang-layer", default=None,
+                    help="v1.0 L2 音腔段：main｜all｜逗号分隔的 <boundary>.<core>.<attach>；"
+                         "缺省不启用（run_id 与历史运行一致）")
+    ap.add_argument("--turns-counter", default="v0.99", choices=("v0.99", "symmetric"),
+                    help="往复度反转计数器：v0.99（历史，首段上行少计 1 次）｜symmetric（修正）")
+    ap.add_argument("--glide-attach", default="off", choices=("off", "v1"),
+                    help="滑音腔头回挂（规格 10-18）：off（v0.99 原分段）｜v1")
     args = ap.parse_args(argv)
 
     cases = cases_from_json(args.cases)
@@ -2000,6 +2359,9 @@ def main(argv=None) -> int:
             else ""
         ),
         cases_source=str(args.cases),
+        qiang_layer=args.qiang_layer,
+        turns_counter=args.turns_counter,
+        glide_attach=args.glide_attach,
     )
     print(json.dumps(
         {

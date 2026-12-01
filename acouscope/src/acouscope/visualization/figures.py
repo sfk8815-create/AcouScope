@@ -97,11 +97,16 @@ def _read_window(audio_path, start_s: float, window_s: float):
     return sig, sr, w0
 
 
-def _analyze(sig, sr, *, template: str, fmin: float, fmax: float, segmenter: str):
+def _analyze(sig, sr, *, template: str, fmin: float, fmax: float, segmenter: str,
+             glide_attach: str = "off"):
+    from ..analysis.glide_attach import glide_attach_params
+
+    ga_params = glide_attach_params(str(glide_attach))  # "off" ⇒ None（与 v0.99 相同）
     tr = stream_pitch(signal=sig, sr=sr, fmin=fmin, fmax=fmax, block_seconds=30.0)
     f0 = np.asarray(tr.f0_hz, dtype=float)
     tuning = get_template(template)
-    model = build_pitch_grid(tr.times, f0, tr.confidence, segmenter=segmenter, tuning=tuning)
+    model = build_pitch_grid(tr.times, f0, tr.confidence, segmenter=segmenter, tuning=tuning,
+                             glide_attach=ga_params)
     return tr, f0, model, tuning
 
 
@@ -748,6 +753,7 @@ def reference_comparison_from_audio(
     tuning_template: str = "12tet",
     note_name: bool = False,
     root_hz: float | None = None,
+    glide_attach: str = "off",
     **render_kwargs,
 ) -> dict:
     """参照系对比的一站式公开路径：读窗 → 分析 → 读数 → 出图。
@@ -763,6 +769,10 @@ def reference_comparison_from_audio(
 
     ``root_hz``：模板根音（Hz，缺省 ``None``＝1/1 取 A4，现行为）；透传
     :func:`reference_comparison_data`，返回值追加 ``template_root_hz``。
+
+    ``glide_attach``：滑音腔头回挂（``"off"``／``"v1"``，规格 10-18；分析日志
+    2026-11-23 23:45 条）。缺省 ``"off"`` 与 v0.99 分段相同；非缺省时返回值追加
+    ``glide_attach`` 键。
     """
     sig, sr, w0 = _read_window(audio_path, window_start_s, window_s)
     _tr, _f0, model, _tuning = _analyze(
@@ -772,6 +782,7 @@ def reference_comparison_from_audio(
         fmin=60.0,
         fmax=1500.0,
         segmenter="hmm",
+        glide_attach=str(glide_attach),
     )
     data = reference_comparison_data(
         model,
@@ -796,6 +807,8 @@ def reference_comparison_from_audio(
     }
     if root_hz is not None:
         out["template_root_hz"] = float(root_hz)
+    if str(glide_attach) != "off":
+        out["glide_attach"] = str(glide_attach)
     return out
 
 

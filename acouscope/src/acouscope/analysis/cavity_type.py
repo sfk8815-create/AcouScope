@@ -56,6 +56,10 @@ __all__ = [
     "classify_detail",
     "repeat_degree",
     "repeat_degree_v2",
+    "TURNS_COUNTERS",
+    "TURNS_COUNTER_SYMMETRIC",
+    "TURNS_COUNTER_V099",
+    "hysteretic_turns",
     "segment_features",
     "tau_sweep",
 ]
@@ -278,6 +282,66 @@ def _hysteretic_turns(vals, thr_cents: float) -> int:
     return _hysteretic_turns_pos(vals, thr_cents)[0]
 
 
+#: 反转计数器版本（v1.0 分段设计规格 10-13）。``"v0.99"`` = :func:`_hysteretic_turns_pos`
+#: 原样（**首段上行时少计 1 次**，见下）；``"symmetric"`` = :func:`_hysteretic_turns_pos_sym`。
+TURNS_COUNTER_V099 = "v0.99"
+TURNS_COUNTER_SYMMETRIC = "symmetric"
+TURNS_COUNTERS: tuple[str, ...] = (TURNS_COUNTER_V099, TURNS_COUNTER_SYMMETRIC)
+
+
+def _hysteretic_turns_pos_sym(vals, thr_cents: float):
+    """方向对称的迟滞反转计数（10-13）：返回 (反转次数, 反转位置索引列表)。
+
+    v0.99 的 :func:`_hysteretic_turns_pos` 在初始方向未定（``direction == 0``）时，
+    上行只更新锚点而不确立方向，随后的下行因 ``direction != 1`` 不计数——即
+    **首段上行的序列少计 1 次反转**，首段下行的序列计数正确（``[0, 20, 0]`` 计 0、
+    ``[0, −20, 0]`` 计 1）。本函数先以"自起点累计位移达 thr"确立初始方向（不计数），
+    之后每次自极值反向位移达 thr 计 1 次，故 ``turns(x) == turns(−x)``。
+    首段下行的序列与 v0.99 结果逐位相同；首段上行且有 ≥1 次反转者恰多 1。
+    """
+    if vals.size < 3:
+        return 0, []
+    thr = float(thr_cents)
+    turns = 0
+    pos: list[int] = []
+    direction = 0
+    hi = lo = anchor = float(vals[0])
+    for idx, v in enumerate(vals[1:], 1):
+        v = float(v)
+        if direction == 0:
+            hi = max(hi, v)
+            lo = min(lo, v)
+            if v - lo >= thr:
+                direction, anchor = 1, v
+            elif hi - v >= thr:
+                direction, anchor = -1, v
+            continue
+        if direction == 1:
+            if v > anchor:
+                anchor = v
+            elif anchor - v >= thr:
+                turns += 1
+                pos.append(idx)
+                direction, anchor = -1, v
+        else:
+            if v < anchor:
+                anchor = v
+            elif v - anchor >= thr:
+                turns += 1
+                pos.append(idx)
+                direction, anchor = 1, v
+    return turns, pos
+
+
+def hysteretic_turns(vals, thr_cents: float, *, counter: str = TURNS_COUNTER_V099) -> int:
+    """按指定计数器版本计反转次数（公开入口；非法版本名报错）。"""
+    if counter == TURNS_COUNTER_V099:
+        return _hysteretic_turns_pos(vals, thr_cents)[0]
+    if counter == TURNS_COUNTER_SYMMETRIC:
+        return _hysteretic_turns_pos_sym(vals, thr_cents)[0]
+    raise ValueError(f"turns counter 须为 {TURNS_COUNTERS}，得到 {counter!r}")
+
+
 def _detrend_residual_cents(vals):
     n = vals.size
     x = np.arange(n, dtype=float)
@@ -289,7 +353,8 @@ def _detrend_residual_cents(vals):
 
 
 def repeat_degree_v2(
-    model, f0, *, mode: str = "fixed", smooth_k: int = 5, min_thr: float = 10.0
+    model, f0, *, mode: str = "fixed", smooth_k: int = 5, min_thr: float = 10.0,
+    counter: str = TURNS_COUNTER_V099,
 ) -> list[dict]:
     """往复度第二轴（修正版）：迟滞计数 + 适度平滑 + 有效性闸。
 
@@ -305,7 +370,11 @@ def repeat_degree_v2(
     该段不计入往复度统计，只单列段数。
     输出字段 ``pp_cents`` 为平滑后去趋势残差极差（图 A／甲-1 共用此口径）；
     ``pp_robust_cents`` 为同残差的 p95−p5，即 adaptive 上限所用的量。
+    ``counter``：反转计数器版本（:data:`TURNS_COUNTERS`；默认 ``"v0.99"`` 保持历史读数，
+    ``"symmetric"`` 修正首段上行少计 1 次的缺陷，见 :func:`_hysteretic_turns_pos_sym`）。
     """
+    if counter not in TURNS_COUNTERS:
+        raise ValueError(f"turns counter 须为 {TURNS_COUNTERS}，得到 {counter!r}")
     if not 5 <= smooth_k <= 10:
         raise ValueError("smooth_k 须在 5–10 帧之间（不得加长到 20 帧以上）")
     rows: list[dict] = []
@@ -344,7 +413,7 @@ def repeat_degree_v2(
                         pp_robust = float(np.percentile(res, 95) - np.percentile(res, 5))
                         upper = max(0.5 * pp_robust, float(min_thr))
                         thr = min(max(1.5 * std, float(min_thr)), upper)
-                turns = _hysteretic_turns(sm_c, thr)
+                turns = hysteretic_turns(sm_c, thr, counter=counter)
                 dur = float(note.end_s - note.start_s)
                 # 振荡频率（每周期 2 次反转）；闸门 12 Hz 即半周期 40 ms
                 rate = turns / (2.0 * dur) if dur > 0 else 0.0

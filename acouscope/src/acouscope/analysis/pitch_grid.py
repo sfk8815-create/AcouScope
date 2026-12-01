@@ -290,6 +290,8 @@ def build_pitch_grid(
     snap_mode: str = SNAP_OFF,
     segmenter: str = "simple",
     tuning: object | None = None,
+    glide_attach: dict | None = None,
+    hmm_grid_cents=None,
 ) -> PitchGridModel:
     """分析管线接线用纯函数（T-802/T-803）：由音高轨迹构建网格模型并按 snap_mode 吸附。
 
@@ -301,10 +303,18 @@ def build_pitch_grid(
     对全部 notes 填段级音级归属（hmm/simple 同一后处理路径，B1-02a）；
     默认 None = 零行为变更（两字段全 None）。
     原始连续 f0_hz 永不修改（反量化铁律）；音符段 f0 恒取段内原始中位数。
+    glide_attach：滑音腔头回挂参数表（:mod:`analysis.glide_attach`，规格 10-18），
+    仅 hmm 分段生效；默认 None = 零行为变更。
+    hmm_grid_cents：NoteHMM 音高位置网格（相对 A4 的绝对音分，规格 10-24），仅 hmm
+    分段生效；默认 None = 十二平均律整半音。
     """
     if segmenter == "hmm":
         from .note_hmm import NoteHMM
-        segs = NoteHMM().segment(times, f0_hz, conf)
+        segs = NoteHMM(grid_cents=hmm_grid_cents).segment(times, f0_hz, conf)
+        if glide_attach is not None:
+            from .glide_attach import reattach_glide_heads
+
+            segs = reattach_glide_heads(segs, times, f0_hz, conf, params=glide_attach)
         model = PitchGridModel(
             notes=[
                 PitchNote(
