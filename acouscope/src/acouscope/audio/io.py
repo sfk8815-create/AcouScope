@@ -56,12 +56,20 @@ def _get_ffmpeg_path() -> str | None:
        acouscope/resources/bin/ffmpeg（Windows 为 ffmpeg.exe）
        ★ 候选名必须带平台后缀：Windows 可执行文件恒带 .exe，
          旧实现两档候选都写无后缀 "ffmpeg"，在 Windows 上 exists() 恒 False（WIN-1 根因）。
-    2. 系统 PATH 中的 ffmpeg（最后回退）
+    2. 用户数据目录 <data>/bin/ffmpeg（设置 › 组件与模型 下载的位置）
+    3. 系统 PATH 中的 ffmpeg（最后回退）
     """
     ffmpeg_name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
     bundled = Path(__file__).resolve().parent.parent / "resources" / "bin" / ffmpeg_name
     if bundled.is_file() and os.access(bundled, os.X_OK):
         return str(bundled)
+    try:
+        from acouscope.utils.config import get_data_dir
+        user = get_data_dir() / "bin" / ffmpeg_name
+        if user.is_file() and os.access(user, os.X_OK):
+            return str(user)
+    except Exception:
+        pass
     return shutil.which("ffmpeg")
 
 
@@ -156,7 +164,8 @@ class AudioIO:
         """
         ff = self._get_ffmpeg()
         if not ff:
-            raise RuntimeError("FFmpeg 未找到")
+            from acouscope.system.components import MissingComponentError
+            raise MissingComponentError("ffmpeg", "FFmpeg 未找到")
 
         proc = subprocess.run(
             [ff, "-hide_banner", "-i", str(filepath)],
@@ -202,9 +211,11 @@ class AudioIO:
         """
         ff = self._get_ffmpeg()
         if not ff:
-            raise RuntimeError(
+            from acouscope.system.components import MissingComponentError
+            raise MissingComponentError(
+                "ffmpeg",
                 f"FFmpeg 未找到，无法解码 {ext} 格式。"
-                f"请重新安装 AcouScope 或将 ffmpeg 加入系统 PATH。"
+                f"请在「设置 › 组件与模型」安装 FFmpeg，或将 ffmpeg 加入系统 PATH。",
             )
 
         # 解析原始采样率

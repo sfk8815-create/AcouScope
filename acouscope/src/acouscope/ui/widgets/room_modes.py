@@ -7,6 +7,7 @@
 - 模态密度分析
 """
 
+import numpy as np
 import pyqtgraph as pg
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
@@ -323,9 +324,15 @@ class RoomModesWidget(QWidget):
         tangential_freqs = [m.frequency for m in self._modes if m.mode_type == "tangential"]
         oblique_freqs = [m.frequency for m in self._modes if m.mode_type == "oblique"]
 
-        self.scatter_axial.setData(axial_freqs, [0] * len(axial_freqs))
-        self.scatter_tangential.setData(tangential_freqs, [-3] * len(tangential_freqs))
-        self.scatter_oblique.setData(oblique_freqs, [-6] * len(oblique_freqs))
+        # 横轴是对数轴（setLogMode(x=True)）：PlotDataItem 会自己取 log10，
+        # ScatterPlotItem 不会——必须传 log10(频率)，否则点落在 10^28…10^300，
+        # 整张图的横轴被撑坏（实机：刻度 10⁻²⁷…10²⁷³、单位「e27Hz」）。
+        def _lx(fs):
+            return [float(np.log10(f)) for f in fs if f > 0]
+        self.scatter_axial.setData(_lx(axial_freqs), [0] * len(_lx(axial_freqs)))
+        self.scatter_tangential.setData(
+            _lx(tangential_freqs), [-3] * len(_lx(tangential_freqs)))
+        self.scatter_oblique.setData(_lx(oblique_freqs), [-6] * len(_lx(oblique_freqs)))
 
         # 更新表格
         self.table_modes.setRowCount(len(self._modes))

@@ -36,6 +36,8 @@ FIELD_SPONSOR_DISMISSED = "sponsor_reminder_dismissed"
 FIELD_LAUNCH_COUNT = "launch_count"
 #: 「继续使用」节流目标（启动序号）；缺键按 0，绝不抛
 FIELD_SPONSOR_SNOOZE_UNTIL_LAUNCH = "sponsor_snooze_until_launch"
+#: 「可选组件可在 设置 › 组件与模型 安装」的一次性提示是否已出现过
+FIELD_COMPONENTS_HINT_SHOWN = "components_hint_shown"
 
 
 def state_path() -> Path:
@@ -123,6 +125,18 @@ def set_sponsor_reminder_dismissed(dismissed: bool = True) -> bool:
     """
     state = load_state()
     state[FIELD_SPONSOR_DISMISSED] = bool(dismissed)
+    return save_state(state)
+
+
+def is_components_hint_shown() -> bool:
+    """首次启动的「可选组件」提示是否已出现过（缺键 = 未出现；绝不抛）。"""
+    return bool(load_state().get(FIELD_COMPONENTS_HINT_SHOWN, False))
+
+
+def set_components_hint_shown(shown: bool = True) -> bool:
+    """记下该提示已出现（只提示一次）。写入成功为 True（绝不抛）。"""
+    state = load_state()
+    state[FIELD_COMPONENTS_HINT_SHOWN] = bool(shown)
     return save_state(state)
 
 

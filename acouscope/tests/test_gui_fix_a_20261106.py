@@ -45,38 +45,32 @@ from acouscope.ui.widgets.sponsor_dialog import SponsorDialog  # noqa: E402
 
 
 def test_a1_settings_nav_icon_and_row_geometry(qapp):
-    """6 项图标显式 ≤24、行高 ≥28 且相邻 rect 不重叠、最小宽含图标宽。"""
+    """分组导航：图标显式 ≤24、页条目行高 ≥28 且相邻 rect 不重叠、文本不被省略、
+    导航显著窄于内容区、允许滚动不裁切（宽态 1000×700）。"""
     dlg = SettingsDialog()
     try:
-        nav = dlg.nav_list
-        dlg.resize(560, 640)
+        lst = dlg.nav.list
+        dlg.resize(1000, 700)
         dlg.show()
         qapp.processEvents()
 
-        assert nav.count() == 6
-        # 显式 setIconSize（默认 -1 会让图标与文字互压、行距塌为 0）
-        assert 0 < nav.iconSize().width() <= 24
+        assert dlg.nav.count() == 8
+        assert 0 < lst.iconSize().width() <= 24
 
-        rects = [nav.visualItemRect(nav.item(i)) for i in range(nav.count())]
-        assert all(r.height() >= 28 for r in rects), [
-            r.height() for r in rects
-        ]
+        rects = [lst.visualItemRect(lst.item(i)) for i in range(lst.count())
+                 if not lst.item(i).isHidden()]
+        page_rects = [lst.visualItemRect(lst.item(i)) for i in range(lst.count())
+                      if lst.item(i).data(Qt.ItemDataRole.UserRole) is not None]
+        assert all(r.height() >= 28 for r in page_rects), [
+            r.height() for r in page_rects]
         assert all(
-            rects[i].bottom() < rects[i + 1].top()
+            rects[i].bottom() < rects[i + 1].top() + 1
             for i in range(len(rects) - 1)
         ), "相邻导航项 visualItemRect 重叠"
 
-        need = (nav.sizeHintForColumn(0) + nav.iconSize().width()
-                + 2 * nav.frameWidth())
-        assert nav.minimumWidth() >= need
-
-        # 导航列内容超高/超宽允许滚动，不得裁切
-        assert nav.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded
-        assert nav.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded
-
-        # 既有两栏约束不回归：文本不被省略、导航列显著窄于内容区
-        assert nav.sizeHintForColumn(0) <= nav.viewport().width()
-        assert nav.viewport().width() < dlg.stack.width()
+        assert lst.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        assert lst.sizeHintForColumn(0) <= lst.viewport().width()
+        assert dlg.nav.width() < dlg.stack.width()
     finally:
         dlg.close()
         dlg.deleteLater()

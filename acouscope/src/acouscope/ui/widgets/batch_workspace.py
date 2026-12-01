@@ -217,7 +217,10 @@ class BatchWorkspace(QWidget):
         self.lbl_files_empty.setObjectName("batchFilesEmpty")
         self.lbl_files_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.lbl_files_empty.hide()
-        left.addWidget(self.lbl_files_empty)
+        self.lbl_files_empty.setWordWrap(True)
+        # 空态提示占住文件区的空间（列表隐藏时不让上面的任务列表把整列吃掉）
+        left.addWidget(self.lbl_files_empty, stretch=1)
+        self.file_list.itemSelectionChanged.connect(self._update_file_buttons)
         self._update_files_empty()  # 初始空态：列表隐藏、空态提示可见
         body.addLayout(left, 2)
 
@@ -319,6 +322,7 @@ class BatchWorkspace(QWidget):
                 self.nav_list.addItem(item)
         finally:
             self.nav_list.blockSignals(False)
+        self.fit_nav_height()
         # 激活模块被清出注册表时回退空态
         if self._active_module is not None and activate_module(self._active_module.name) is None:
             self._set_active(None)
@@ -459,6 +463,21 @@ class BatchWorkspace(QWidget):
         self.file_list.setVisible(not empty)
         self.lbl_files_empty.setVisible(empty)
         self.lbl_files_empty.setText(tr("batch.files_empty"))
+        self._update_file_buttons()
+
+    def _update_file_buttons(self) -> None:
+        """无文件时「全选」不可点；没有选中行时「移除所选」不可点。"""
+        has = self.file_list.count() > 0
+        self.btn_check_all.setEnabled(has)
+        self.btn_remove.setEnabled(has and bool(self.file_list.selectedItems()))
+
+    def fit_nav_height(self) -> None:
+        """任务类型列表按条目数收高（几个模块就几行），把空间让给文件区。"""
+        n = max(1, self.nav_list.count())
+        row = self.nav_list.sizeHintForRow(0) if self.nav_list.count() else \
+            self.nav_list.fontMetrics().height() + 8
+        frame = 2 * self.nav_list.frameWidth()
+        self.nav_list.setMaximumHeight(row * min(n, 6) + frame + 4)
 
     def _refresh_row_statuses(self) -> None:
         """逐行显示入档状态（已入档/新登记；无 manager 时只显文件名）。"""

@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/license-GPL--3.0--only-blue" alt="ライセンス: GPL-3.0-only">
   <img src="https://img.shields.io/badge/python-3.10%2B-green" alt="Python 3.10+">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" alt="プラットフォーム">
-  <img src="https://img.shields.io/badge/version-0.99.20261011_Beta-orange" alt="バージョン 0.99.20261011（Beta）">
+  <img src="https://img.shields.io/badge/version-0.99.20261201_Beta-orange" alt="バージョン 0.99.20261201（Beta）">
 </p>
 
 <p align="center">
@@ -273,7 +273,7 @@ AcouScope/
 
 ## ロードマップ
 
-- **v0.99.20261011（Beta、現行）** —— 9 つの解析エンジン、インターフェースは英語・簡体字・繁体字環境に完全対応（韓国語・日本語は部分対応、引き続き整備中）、テーマシステム、出版水準の書き出し；4 プラットフォームのインストーラーは正式配布済み、そのままダウンロード可能 —— 本ベータは意図的にコード署名／公証を行っていません。初回起動で止まった場合は公式サイト「問題が起きたときの対処法」の案内に従ってください
+- **v0.99.20261201（Beta、現行）** —— 9 つの解析エンジン、インターフェースは英語・簡体字・繁体字環境に完全対応（韓国語・日本語は部分対応、引き続き整備中）、テーマシステム、出版水準の書き出し；今回配布するのは macOS（Apple シリコン）版のみで、そのままダウンロードできます。Intel Mac・Windows・Linux は準備中です —— 本ベータは意図的にコード署名／公証を行っていません。初回起動で止まった場合は公式サイト「問題が起きたときの対処法」の案内に従ってください
 - **v1.0** —— バッチ処理、プラグイン機構、定 Q 変換／ウェーブレット変換、正式リリース
 
 ## 謝辞

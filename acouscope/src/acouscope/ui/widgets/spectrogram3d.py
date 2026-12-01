@@ -286,7 +286,7 @@ class Spectrogram3DWidget(QWidget):
         toolbar.addWidget(_seg)
 
         # 以波形指针为中心快速选段
-        self.btn_pointer = QPushButton("指针±2s")
+        self.btn_pointer = QPushButton(tr("spectrogram3d.btn_pointer"))
         self.btn_pointer.setToolTip(tr("spectrogram3d.tip_segment"))
         self.btn_pointer.clicked.connect(self._on_pointer_centered)
         toolbar.addWidget(self.btn_pointer)

@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import weakref
 
-from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtCore import Qt, QTimer, pyqtSlot
 from PyQt6.QtWidgets import QFrame, QLabel, QVBoxLayout, QWidget
 
 from acouscope.ui import theme
@@ -103,6 +103,11 @@ def _toast_qss(c: dict) -> str:
 
 class ToastWidget(QFrame):
     """单条 toast。level 属性驱动 T-502 语义 QSS 左边框色。"""
+
+    @pyqtSlot()
+    def _on_auto_close(self) -> None:
+        """到点自动关闭（计时器连到 toast 自己的槽：toast 销毁时 Qt 自动断开）。"""
+        _close_toast(self)
 
     def __init__(self, message: str, level: str = "info", parent=None):
         super().__init__(parent)
@@ -215,7 +220,9 @@ def show_toast(
     #   仍以 toast 为父留在定时器表里派发 → 命中失效 slot → SIGSEGV。
     timer = QTimer(toast)
     timer.setSingleShot(True)
-    timer.timeout.connect(lambda: _close_toast(toast))
+    # 连到 toast 自己的槽而不是 Python lambda：lambda 走 PyQt 代理，闭包被 GC 后
+    # C++ 计时器仍会派发 → PyQtSlot::call 段错误（整套测试一次跑的崩溃点之一）
+    timer.timeout.connect(toast._on_auto_close)
     toast._timer = timer  # 显式所有权：生命周期 ≥ toast 存活期
     timer.start(duration)
 

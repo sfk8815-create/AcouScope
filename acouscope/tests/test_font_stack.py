@@ -60,7 +60,10 @@ def _src_py_files() -> list[pathlib.Path]:
 # ① / ② 三平台覆盖 + macOS 链首
 # ----------------------------------------------------------------------
 
-def test_family_chain_covers_three_platforms():
+def test_family_chain_covers_three_platforms(monkeypatch):
+    # 测令牌链本身：屏蔽「按本机已安装族过滤」，否则单进程全量时
+    # 前序测试已建 QApplication，本机无 Windows/Linux 字体即被滤掉。
+    monkeypatch.setattr(theme, "_installed_family_names", lambda: None)
     for name, chain in (("ui_font_families", theme.ui_font_families()),
                         ("ui_mono_families", theme.ui_mono_families())):
         assert chain, f"{name}() 不得为空"

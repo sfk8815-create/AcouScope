@@ -166,14 +166,15 @@ def test_shared_left_page_entries_mutually_exclusive(window):
     assert window.ribbon_btn_help.isChecked() is True
     assert window.action_quickstart.isChecked() is True
     assert window.action_manual.isChecked() is False
-    # 同 index=4（设置页）双入口：ribbon 置底 ⚙ 与菜单 action_settings 同勾选
+    # 设置是独立窗口（「打开」型入口）：点击只开窗，入口不常亮，也不改左栏当前页
     window.ribbon_btn_settings.setChecked(True)
-    assert window.left_content.currentIndex() == 4
-    assert window.ribbon_btn_settings.isChecked() is True
-    assert window.action_settings.isChecked() is True
-    # 异 index 入口（index0 文件钮）随之复位（同实例多入口互斥的批4d 等价口径）
+    assert window._settings_panel.isWindow() and window._settings_panel.isVisible()
+    assert window.left_content.currentIndex() == 1
+    assert window.ribbon_btn_settings.isChecked() is False
+    assert window.action_settings.isChecked() is False
+    window._settings_panel.close()
     assert window.btn_header_files.isChecked() is False
-    assert window.ribbon_btn_help.isChecked() is False
+    assert window.ribbon_btn_help.isChecked() is True      # index1 页仍是当前页
     # 批4d：抽屉实现整档删除（原 test_shared_drawer_entries 的主语 drawer.py 已不存在）
     assert not _DRAWER_PY.exists()
 
@@ -366,18 +367,22 @@ def test_files_header_toggle_bidirectional(window):
 
 
 def test_ribbon_settings_toggle_and_action_sync(window):
-    """⑩ 设置入口（ribbon ⚙ / 菜单 action）同页同步；再点收回。"""
+    """⑩ 设置入口（ribbon ⚙ / 菜单 action）= 打开独立窗口：不常亮、不动左栏；
+    再点只是把同一窗口带到前台。"""
+    collapsed = window.left_panel.is_collapsed()
     window.ribbon_btn_settings.click()
-    assert window.left_panel.is_collapsed() is False
-    assert window.left_content.currentWidget() is window._settings_panel
-    assert window.ribbon_btn_settings.isChecked() is True
-    assert window.btn_header_files.isChecked() is False
-    assert window.action_settings.isChecked() is True   # 同一持续态界面 → 同勾选
-
-    window.ribbon_btn_settings.click()
-    assert window.left_panel.is_collapsed() is True
+    panel = window._settings_panel
+    assert panel.isWindow() and panel.isVisible()
+    assert window.left_panel.is_collapsed() is collapsed
     assert window.ribbon_btn_settings.isChecked() is False
     assert window.action_settings.isChecked() is False
+    assert window.btn_header_files.isChecked() is False
+
+    window.ribbon_btn_settings.click()
+    assert window._settings_panel is panel and panel.isVisible()
+    assert window.left_panel.is_collapsed() is collapsed
+    assert window.ribbon_btn_settings.isChecked() is False
+    panel.close()
 
     # T-1054 批1b #8：面板头快速入门钮（index1）同槽语义一致 ——
     # 单击展开+切快速入门页；再点收回（折叠左栏）
@@ -390,14 +395,16 @@ def test_ribbon_settings_toggle_and_action_sync(window):
     assert window.btn_header_quickstart.isChecked() is False
 
 
-def test_settings_action_toggle_expands_and_collapses(window):
-    """⑩ 菜单设置入口（Ctrl+,）为开关：勾选展开切页；再点（取消）折叠左栏。"""
+def test_settings_action_opens_window_without_toggling_sidebar(window):
+    """⑩ 菜单设置入口（Ctrl+,）打开独立窗口；重复触发不折叠左栏、不遗留勾选。"""
+    collapsed = window.left_panel.is_collapsed()
     window.action_settings.trigger()
-    assert window.left_panel.is_collapsed() is False
-    assert window.left_content.currentWidget() is window._settings_panel
-    window.action_settings.trigger()
-    assert window.left_panel.is_collapsed() is True
+    assert window._settings_panel.isWindow() and window._settings_panel.isVisible()
+    window.action_settings.trigger()                       # 再触发 = 带到前台
+    assert window._settings_panel.isVisible()
+    assert window.left_panel.is_collapsed() is collapsed
     assert window.action_settings.isChecked() is False
+    window._settings_panel.close()
 
 
 # ----------------------------------------------------------------------

@@ -80,66 +80,72 @@ def test_sources_de_modalized():
 
 
 def test_settings_two_column_nav_and_stack(qapp):
-    """两栏结构：左导航 QListWidget 与右 QStackedWidget 各 6 项，顺序即原 tab 序。"""
+    """两栏结构：左分组导航（SettingsNav）与右 QStackedWidget 各 8 页；
+    页序 = stack 序，分组标题不占页序。"""
     from acouscope.i18n import tr
 
     d = SettingsDialog()
     try:
-        assert isinstance(d.nav_list, QListWidget)
-        assert isinstance(d.stack, QStackedWidget)
-        assert d.nav_list.count() == 6
-        assert d.stack.count() == 6
-        assert [d.nav_list.item(i).text() for i in range(6)] == [
+        assert d.nav.count() == 8
+        assert d.stack.count() == 8
+        assert [d.nav.page_text(i) for i in range(8)] == [
             tr("settings.tab.general"),
             tr("settings.tab.audio_device"),
             tr("settings.tab.ai"),
             tr("settings.tab.interface"),
             tr("settings.tab.shortcuts"),
             tr("settings.tab.export"),
+            tr("settings.tab.components"),
+            tr("settings.tab.about"),
         ]
+        assert d.nav.group_titles() == [
+            tr("settings.group.prefs"), tr("settings.group.smart"),
+            tr("settings.group.system")]
     finally:
         d.deleteLater()
 
 
 def test_settings_switch_to_tab_syncs_both_columns(qapp):
-    """switch_to_tab / 点左导航 → 左右两栏索引同步，6 页均可达。"""
+    """switch_to_tab / 点左导航 → 左右两栏索引同步，8 页均可达。"""
     d = SettingsDialog()
     try:
         for name, idx in (
             ("general", 0), ("audio", 1), ("ai", 2), ("interface", 3),
-            ("shortcuts", 4), ("export", 5),
+            ("shortcuts", 4), ("export", 5), ("components", 6), ("about", 7),
         ):
             d.switch_to_tab(name)
-            assert d.nav_list.currentRow() == idx
+            assert d.nav.current_page() == idx
             assert d.stack.currentIndex() == idx
             assert d.stack.currentWidget() is d.stack.widget(idx)
-        d.nav_list.setCurrentRow(4)  # 反向：左导航 → 右内容
+        d.nav.set_current_page(4)  # 反向：左导航 → 右内容
         assert d.stack.currentIndex() == 4
     finally:
         d.deleteLater()
 
 
-def test_settings_two_column_no_clip_at_sidebar_width(qapp):
-    """左栏展开宽度内完整显示：左列窄、无省略；6 页最小宽 ≤ 内容栈宽。"""
+def test_settings_nav_form_follows_width(qapp):
+    """紧凑（侧栏宽）= 顶部下拉；宽 = 左分组导航且窄于内容区；各页最小宽不撑破。"""
     d = SettingsDialog()
     d.resize(560, 640)
     d.show()
     try:
         qapp.processEvents()
-        # 布局遵从最小宽约束：若任一页 min 超宿主宽则窗口会自行撑宽 → 判失败
         assert d.width() <= 560
-        nav_vp = d.nav_list.viewport().width()
-        stack_w = d.stack.width()  # QStackedWidget 非 QAbstractScrollArea，无 viewport
-        assert nav_vp > 0 and stack_w > 0
-        assert nav_vp < stack_w, "左标签栏应显著窄于右内容区"
-        assert d.nav_list.sizeHintForColumn(0) <= nav_vp, "左导航文本被省略"
+        assert d.nav.isHidden() and not d.nav_combo.isHidden()
+        stack_w = d.stack.width()
         for i in range(d.stack.count()):
             d.stack.setCurrentIndex(i)
             qapp.processEvents()
             page = d.stack.widget(i)
             assert page.minimumSizeHint().width() <= stack_w, (
-                f"page{i} 最小宽 {page.minimumSizeHint().width()} > 内容区宽 {stack_w}"
-            )
+                f"page{i} 最小宽 {page.minimumSizeHint().width()} > 内容区宽 {stack_w}")
+        d.resize(1000, 700)
+        qapp.processEvents()
+        assert not d.nav.isHidden() and d.nav_combo.isHidden()
+        assert d.nav.width() < d.stack.width(), "左导航应显著窄于右内容区"
+        # 下拉与导航同源：同一页序
+        assert [d.nav_combo.itemText(i) for i in range(8)] == [
+            d.nav.page_text(i) for i in range(8)]
     finally:
         d.close()
         d.deleteLater()

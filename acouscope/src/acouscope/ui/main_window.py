@@ -31,6 +31,8 @@ from PyQt6.QtWidgets import (
     QToolButton,
 )
 from PyQt6.QtCore import Qt, QTimer, QThread, pyqtSignal
+
+from acouscope.ui.deferred import call_later
 from PyQt6.QtGui import QAction, QActionGroup, QKeySequence
 
 from acouscope.app.controller import AppController
@@ -94,6 +96,10 @@ def _is_headless_qt() -> bool:
 # CB-011 B-2：左图标栏宽度（Obsidian 风格窄条 44px，几何尺寸字面值；
 # 颜色一律 theme 派生，禁硬编码 hex）
 _RIBBON_WIDTH = 44
+
+#: 精简包首次启动提示关心的组件，及提示延迟（毫秒）
+_RECOMMENDED_COMPONENTS = ("ffmpeg", "swift_f0")
+_COMPONENTS_HINT_DELAY_MS = 1500
 
 # T-1017：赞助致谢框延后拍数（毫秒）。正延迟 + 恢复确认 singleShot(0) 保证
 # 二者错峰，不同帧抢焦点；恢复确认若为模态 exec，本拍数须待其关闭后才触发。
@@ -673,18 +679,48 @@ class MainWindow(QMainWindow):
         timer = getattr(self, "_autosave_timer", None)
         if timer is not None and not timer.isActive():
             timer.start()
-        QTimer.singleShot(0, self._prompt_restore_autosave)
+        call_later(self, 0, self._prompt_restore_autosave)
         # T-1017/T-1110：首次运行时间落盘（纯装机记录；已存在则不覆盖），
         # 启动计数 +1（第 5 次启动起每次均弹）；再以正延迟排入赞助致谢框判定
         # ——与恢复确认错峰，禁同帧抢焦点
         ensure_first_run()
         bump_launch_count()
-        QTimer.singleShot(_SPONSOR_PROMPT_DELAY_MS, self._maybe_show_sponsor_dialog)
+        call_later(self, _SPONSOR_PROMPT_DELAY_MS, self._maybe_show_sponsor_dialog)
+        # 精简包（不带 ffmpeg / 音高模型等）首次启动：一次性提示去哪里安装；
+        # 比赞助框早一拍，且只是 toast，不抢焦点
+        call_later(self, _COMPONENTS_HINT_DELAY_MS,
+                   self._maybe_show_components_hint)
         # C·2026-11-06：自动路径挂载点**保留**（用户在设置里开启后，每日自动
         # 检查照常工作）；缺键默认关闭 ⇒ should_run_update_check() 首行短路静默
         # 返回（零 fetch、零弹框）；每启动至多排一次（`_first_show_done` 闸门）。
-        QTimer.singleShot(_UPDATE_CHECK_DELAY_MS,
-                          lambda: self._on_check_updates(manual=False))
+        call_later(self, _UPDATE_CHECK_DELAY_MS,
+                   lambda: self._on_check_updates(manual=False))
+
+    def _maybe_show_components_hint(self) -> None:
+        """精简包首次启动：若有可装的可选组件尚未安装，提示一次安装位置。
+
+        只看「推荐组件」（ffmpeg / SwiftF0）且仅限当前平台能安装的；全齐则不提示。
+        非模态 toast，出现过即落盘，之后永不再提示（用户可随时在设置里装）。
+        """
+        from acouscope import state
+        from acouscope.system import components as comp
+
+        if getattr(self, "_components_hint_checked", False):
+            return
+        self._components_hint_checked = True
+        try:
+            if state.is_components_hint_shown():
+                return
+            missing = [cid for cid in _RECOMMENDED_COMPONENTS
+                       if comp.platform_supported(comp.get_component(cid))
+                       and comp.status(cid) is comp.Status.NOT_INSTALLED]
+            if not missing:
+                return
+            show_toast(self, tr("components.firstrun.hint"), level="info",
+                       duration=9000)
+            state.set_components_hint_shown(True)
+        except Exception:
+            return        # 启动路径：任何失败都不得影响使用
 
     def _maybe_show_sponsor_dialog(self) -> None:
         """启动后自动弹赞助致谢框——**第 5 次启动起、此后每次启动均弹**（T-1110 反转 #3）。
@@ -1982,6 +2018,22 @@ class MainWindow(QMainWindow):
             3: "room_acoustic",
             4: "chart_designer",
         }.get(index)
+        # 检查器「当前视图」跟着全铺页走（原先停在「波形」等与当前页无关的内容）
+        ins = getattr(self, "inspector_panel", None)
+        if ins is not None and hasattr(ins, "set_view_name"):
+            page_names = {
+                1: tr("action.batch"),
+                2: tr("toolbar.room_modal"),
+                3: tr("toolbar.room_acoustic"),
+                4: tr("action.chart_designer"),
+            }
+            if index in page_names:
+                ins.set_view_name(page_names[index].rstrip("….").strip())
+            elif index == 0:
+                try:
+                    ins.set_view_name(self._current_view_name())
+                except Exception:
+                    pass
         for name in ("batch_workspace", "room_modal", "room_acoustic", "chart_designer"):
             btn = getattr(self, "btn_toggle_" + name, None)
             if btn is not None:
@@ -2022,7 +2074,16 @@ class MainWindow(QMainWindow):
             "chart_designer": 4,
         }[workspace]
         # 已在目标页 → 收回 index0；否则进入对应全铺页
-        self._set_workspace_page(0 if stack.currentIndex() == target else target)
+        entering = stack.currentIndex() != target
+        if entering and workspace == "batch":
+            ws = getattr(self, "batch_workspace", None)
+            if ws is not None:
+                ws.set_manager(self.controller.project)
+                # 文件集为空时，先放入当前已打开的音频（省去再手动添加一次）
+                cur = getattr(self.controller, "current_file", None)
+                if ws.file_list.count() == 0 and cur is not None and Path(cur).exists():
+                    ws.add_paths([str(cur)])
+        self._set_workspace_page(target if entering else 0)
 
     def _open_batch_workspace(self, paths=None, module_name=None) -> None:
         """框架级入口：进入批处理页（index1）并预载文件集。
@@ -2319,6 +2380,13 @@ class MainWindow(QMainWindow):
             )
             panel.applied.connect(self._on_settings_applied)
             panel.cancelled.connect(self._on_settings_cancelled)
+            panel.check_updates_requested.connect(
+                lambda: self._on_check_updates(manual=True))
+            # 独立顶层窗口（非模态，不进侧栏）：双栏分组导航 + 搜索需要宽度
+            panel.setWindowFlag(Qt.WindowType.Window, True)
+            panel.setWindowTitle(tr("sidebar.tab.settings"))
+            panel.resize(*self._SETTINGS_WINDOW_SIZE)
+            panel.setMinimumSize(*self._SETTINGS_WINDOW_MIN)
             self._settings_panel = panel
             return panel
         except Exception:
@@ -2509,7 +2577,6 @@ class MainWindow(QMainWindow):
         finally:
             self._applying_width_cap = False
 
-
     def _fit_left_width(self) -> None:
         """左栏展开态按内容自适应宽度（用户手动拖拽值优先，不覆盖）。"""
         left_panel = getattr(self, "left_panel", None)
@@ -2527,29 +2594,34 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001 — 布局自适应永不抛
             pass
 
-    def _activate_settings_tab(self) -> None:
-        """切左栏「设置」内容并展开左栏（菜单/ribbon ⚙/快捷键共同入口）。
+    #: 设置独立窗口的初始尺寸 / 最小尺寸（双栏导航需要约 640 以上的宽度）
+    _SETTINGS_WINDOW_SIZE = (980, 700)
+    _SETTINGS_WINDOW_MIN = (560, 420)
 
-        SettingsDialog 懒构建：首次入口以实例替换占位页（页1），此后单实例
-        常驻；占位页只存在于从未打开设置之前（_settings_panel is None）。
+    def _activate_settings_tab(self) -> None:
+        """打开「设置」独立窗口（菜单 / ribbon ⚙ / 快捷键 / 各处跳转的共同入口）。
+
+        SettingsDialog 懒构建、单实例常驻；窗口非模态，可与主窗并排。再次进入
+        只把窗口带到前台（已打开则不重复创建）。关闭窗口 = 隐藏，状态保留。
         """
-        content = getattr(self, "left_content", None)
-        if content is None:
-            return
         panel = getattr(self, "_settings_panel", None)
         if panel is None:
-            # 移除占位页，构建并追加真实 SettingsDialog 实例
-            ph = getattr(self, "_settings_placeholder", None)
-            if ph is not None:
-                content.removeWidget(ph)
-                ph.deleteLater()
-                self._settings_placeholder = None
             panel = self._build_settings_panel()
-            content.addWidget(panel)
-        # 面板内「关闭」曾把自身隐藏：重入时恢复可见
-        if panel.isHidden():
+        if not hasattr(panel, "switch_to_tab"):
+            return                      # 构建失败的占位页：无窗口可开
+        first = not getattr(self, "_settings_window_placed", False)
+        if panel.isHidden() or not panel.isVisible():
+            # 重新打开：把「是否已应用」清零，未应用就关闭才会回滚主题预览
+            panel._applied = False
             panel.show()
-        self._show_left_content(panel)
+        panel.raise_()
+        panel.activateWindow()
+        if first:
+            self._settings_window_placed = True
+            geo = self.frameGeometry()
+            panel.move(geo.center() - panel.rect().center())
+        # 左栏的设置勾选态收回（设置不再占左栏页）
+        self._sync_left_ribbon_toggle()
 
     def _activate_files_tab(self) -> None:
         """ribbon「文件」图标入口：切回左栏文件浏览器并展开左栏。"""
@@ -2732,6 +2804,7 @@ class MainWindow(QMainWindow):
         self._ai_panel = panel
         # T-1011：面板写回 ai_config.json → 同会话刷新左栏设置面板三档字段
         panel.config_changed.connect(self._on_ai_config_changed)
+        panel.components_requested.connect(self.open_components_page)
         host_layout.addWidget(panel)
         # PI-G4a-2 §2.1d：右栏页切换统一经互斥唯一点（先关旧页 + 展开右栏）
         self._show_side_page("right", host)
@@ -2986,6 +3059,9 @@ class MainWindow(QMainWindow):
             self._multitrack_analysis_task_id = None
             _release_io()
             self.multitrack_panel.refresh_presentation()
+            # 逐轨分析把样本载入内存后轨道区要重绘，否则其余轨的包络停在旧帧、
+            # 看起来像消失了（实机巡检 M4；multitrack_view.py 为禁碰档，故在宿主侧补）
+            self.multitrack_panel.view.update()
 
         def on_fail(_error) -> None:
             self._multitrack_analysis_task_id = None
@@ -3242,8 +3318,28 @@ class MainWindow(QMainWindow):
             self.fileOpened.emit(filepath)
 
         except Exception as e:
-            show_toast(self, f"无法打开文件:\n{str(e)}", level="error")
+            from acouscope.system.components import missing_component_of
+            cid = missing_component_of(e)
+            if cid:
+                # 缺可选组件：给明确去向，并直接跳到「组件与模型」对应卡片
+                show_toast(self, tr("components.missing.toast")
+                           .replace("{name}", tr(f"components.{cid}.name")),
+                           level="warning")
+                self.open_components_page(cid)
+            else:
+                show_toast(self, f"无法打开文件:\n{str(e)}", level="error")
             self.lbl_status.setText(tr("status.ready"))
+
+    def open_components_page(self, cid: str | None = None) -> None:
+        """打开 设置 › 组件与模型，并定位到某个组件（缺组件提示的统一去向）。"""
+        self._activate_settings_tab()
+        panel = getattr(self, "_settings_panel", None)
+        if panel is None or not hasattr(panel, "switch_to_tab"):
+            return
+        panel.switch_to_tab("components")
+        page = getattr(panel, "components_page", None)
+        if page is not None:
+            page.focus_component(cid)
 
     def _sync_after_open(self, info):
         """音频打开后的 UI 同步。"""
@@ -4976,6 +5072,44 @@ class MainWindow(QMainWindow):
             self.view_container.addWidget(widget)  # 幂等防御
         self._view_widgets[index] = widget
         self.view_container.setCurrentWidget(widget)
+        self._schedule_time_align()
+
+    def _schedule_time_align(self) -> None:
+        """下一拍对齐时间类分析图与波形的绘图区（合并多次触发）。"""
+        if not getattr(self, "_time_align_hooked", False):
+            self._time_align_hooked = True
+            # 波形或分析区尺寸变化（拖分隔条 / 开关侧栏 / 改窗口）→ 重新对齐
+            wpw = getattr(getattr(self, "waveform_widget", None), "plot_widget", None)
+            if wpw is not None:
+                wpw.getPlotItem().getViewBox().sigResized.connect(
+                    lambda *_: self._schedule_time_align())
+        if getattr(self, "_time_align_pending", False):
+            return
+        self._time_align_pending = True
+
+        def _run():
+            self._time_align_pending = False
+            self._align_time_views()
+        call_later(self, 0, _run)
+
+    def _align_time_views(self) -> None:
+        """时间类分析图（语谱图 / 音高 / 共振峰 / 音色）左右与波形绘图区对齐。"""
+        from acouscope.ui import time_align
+
+        wpw = getattr(getattr(self, "waveform_widget", None), "plot_widget", None)
+        if wpw is None:
+            return
+        changed = False
+        for view in self._time_views():
+            for pw in time_align.time_plots(view):
+                if not getattr(pw, "_acouscope_align_hooked", False):
+                    pw._acouscope_align_hooked = True
+                    pw.getPlotItem().getViewBox().sigResized.connect(
+                        lambda *_: self._schedule_time_align())
+                    time_align.match_x_range(wpw, pw)
+                changed = time_align.align_to(wpw, pw, self) or changed
+        if changed:
+            self._schedule_time_align()        # 再跑一拍确认收敛
 
     def _build_analysis_view(self, index: int):
         """按视图索引构建分析视图（懒构建入口，分发到 7 个构建路径）。"""
@@ -5183,6 +5317,11 @@ class MainWindow(QMainWindow):
             self._multitrack_mode = True
             self.waveform_widget.hide()
             panel.show()
+            # 下方分析区仍分析单轨主文件（不是任一轨）：标题写明，免得和
+            # 状态栏「当前轨 …」混淆（实机巡检）
+            hdr = getattr(self, "analysis_panel_header", None)
+            if hdr is not None:
+                hdr.set_title(tr("multitrack.analysis_scope_main"))
         panel.refresh_presentation()      # T-1009：进态即按会话 + 缓存重建对比呈现
         self._apply_multitrack_action_states()
         self._update_multitrack_status()
@@ -5209,6 +5348,9 @@ class MainWindow(QMainWindow):
         self._multitrack_prev_enabled = {}
         self._multitrack_mode = False
         panel.hide()
+        hdr = getattr(self, "analysis_panel_header", None)
+        if hdr is not None:
+            hdr.set_title(tr("toolbar.analysis"))
         self.waveform_widget.show()
         act = self._multitrack_action()
         if act is not None and act.isChecked():
@@ -6086,7 +6228,7 @@ class MainWindow(QMainWindow):
                     self._fft_update_pending = True
                     # 使用 QTimer.singleShot 做防抖，200ms 延迟
                     from PyQt6.QtCore import QTimer
-                    QTimer.singleShot(30, self._update_fft_from_position)
+                    call_later(self, 30, self._update_fft_from_position)
 
             def _update_fft_from_position():
                 """真正执行 FFT 更新。"""
@@ -6413,7 +6555,8 @@ class MainWindow(QMainWindow):
             self._cache_put(cache_key, result)
             self._build_pitch_widget(result)
 
-        self._run_analysis_async("检测音高...", compute, done, "音高检测失败")
+        self._run_analysis_async(tr("main_window.status.pitch_detecting"), compute, done,
+                                 tr("main_window.status.pitch_failed"))
 
     def _build_pitch_widget(self, result):
         """主线程构建音高曲线控件。"""
@@ -6428,8 +6571,16 @@ class MainWindow(QMainWindow):
         self._pitch_widget = pitch_widget
         # T-326 Pδ：注入悬停读数上抛回调（悬停 overlay 就近显示 + 状态栏同步）
         self._inject_hover_readout(pitch_widget)
+        # 与共振峰 / 音色同口径：接上时间交互（单击定位、拖动、平移联动）
+        self._link_time_view_signals(pitch_widget)
         # T-922：异步构建完成后补推音律标尺叠加层（会话内状态）
         self._apply_tuning_overlay()
+        # 收尾状态栏（原先一直停在「检测音高...」）
+        f0_arr = np.asarray(f0, dtype=float)
+        voiced = int(np.sum(np.isfinite(f0_arr) & (f0_arr > 0)))
+        self.lbl_status.setText(
+            tr("main_window.status.pitch_done").format(
+                frames=len(times), voiced=voiced))
 
 
     def _collect_export_metadata(self):
@@ -7462,7 +7613,7 @@ class MainWindow(QMainWindow):
         self.lbl_status.setText(tr("status.computing_3d"))
 
         gen = self._analysis_gen
-        QTimer.singleShot(0, lambda: self._build_spectrogram3d(gen, region))
+        call_later(self, 0, lambda: self._build_spectrogram3d(gen, region))
 
     def _build_spectrogram3d(self, gen: int, region: tuple[float, float] | None = None):
         """构建 3D 频谱图控件（matplotlib 渲染须在主线程）。"""
@@ -7504,17 +7655,24 @@ class MainWindow(QMainWindow):
                 lambda: self._on_right_page_toggled(True, 2)
             )
 
-            t0, t1 = widget.segment
-            self.lbl_status.setText(
-                tr("main_window.chart.spectrum3d_title").format(
-                    t0=f"{t0:.2f}",
-                    t1=f"{t1:.2f}",
-                    mode=widget.cmb_mode.currentText(),
-                )
-            )
+            def _status_3d(*_args, _w=widget):
+                # 只在 3D 视图在前台时改状态栏（防止后台改动盖掉别的视图的说明）
+                if self.view_container.currentWidget() is not _w:
+                    return
+                t0, t1 = _w.segment
+                self.lbl_status.setText(
+                    tr("main_window.chart.spectrum3d_title").format(
+                        t0=f"{t0:.2f}", t1=f"{t1:.2f}",
+                        mode=_w.cmb_mode.currentText()))
+            _status_3d()
+            # 切模式 / 改乐段后状态栏跟着变（原先一直停在首次的「3D曲面」）
+            widget.cmb_mode.currentIndexChanged.connect(_status_3d)
+            widget.spn_t0.valueChanged.connect(_status_3d)
+            widget.spn_t1.valueChanged.connect(_status_3d)
 
         except Exception as e:
-            show_toast(self, f"3D 频谱图分析失败:\n{str(e)}", level="warning")
+            show_toast(self, tr("main_window.status.spectrum3d_failed").format(err=e),
+                       level="warning")
             self.lbl_status.setText(tr("status.ready"))
         finally:
             QApplication.restoreOverrideCursor()
@@ -7957,7 +8115,7 @@ class MainWindow(QMainWindow):
     def _on_open_project(self):
         """打开项目。"""
         filepath, _ = QFileDialog.getOpenFileName(
-            self, "打开项目", "", "AcouScope 项目 (*.acouproj)"
+            self, tr("project.dlg_open"), "", tr("project.filter")
         )
         if not filepath:
             return
@@ -7973,7 +8131,7 @@ class MainWindow(QMainWindow):
             else:
                 show_toast(
                     self,
-                    "项目已加载，但其中的音频文件均不存在，\n请手动打开音频文件。",
+                    tr("project.audio_missing"),
                     level="warning",
                 )
 
@@ -7991,7 +8149,7 @@ class MainWindow(QMainWindow):
                 ins.set_manager(self.controller.project)
 
         except Exception as e:
-            show_toast(self, f"无法打开项目:\n{str(e)}", level="error")
+            show_toast(self, tr("project.open_failed").format(err=e), level="error")
             self.lbl_status.setText(tr("status.ready"))
 
     def _on_save_project(self):
@@ -8008,7 +8166,7 @@ class MainWindow(QMainWindow):
             default_name = self.controller.current_file.stem + ".acouproj"
 
         filepath, _ = QFileDialog.getSaveFileName(
-            self, "项目另存为", default_name, "AcouScope 项目 (*.acouproj)"
+            self, tr("project.dlg_save_as"), default_name, tr("project.filter")
         )
         if not filepath:
             return
@@ -8026,7 +8184,7 @@ class MainWindow(QMainWindow):
                 tr("status.project_saved").format(path=self.controller.project.filepath)
             )
         except Exception as e:
-            show_toast(self, f"无法保存项目:\n{str(e)}", level="error")
+            show_toast(self, tr("project.save_failed").format(err=e), level="error")
 
     def _collect_harmonic_marks(self):
         """收集频谱控件的谐波标记（转为可 JSON 序列化的数据）。"""
@@ -8446,6 +8604,11 @@ class MainWindow(QMainWindow):
         data = self.controller.audio_data
         sr = self.controller.sample_rate
         base = path.stem
+        if preview:
+            # 设计器预览写的是临时文件（acouscope_chart_designer_preview.png），
+            # 不能拿它的文件名当图题；改用当前音频名，与默认导出名一致
+            cur = getattr(self.controller, "current_file", None)
+            base = Path(cur).stem if cur is not None else ""
         dpi = self._export_dpi() if dpi is None else int(dpi)
 
         # T-1045（裁决撞名口径）：用户设了标题 → 用用户文本；否则回落 base（产物不变）
@@ -8736,14 +8899,14 @@ class MainWindow(QMainWindow):
             if index == 0:
                 self._activate_files_tab()
             elif index == 4:
-                self._activate_settings_tab()
+                self._activate_settings_tab()      # 独立窗口；入口勾选态随即收回
             elif index == 1:
                 self._show_left_content(getattr(self, "_quickstart_page", None))
             elif index == 2:
                 self._show_left_content(getattr(self, "_manual_page", None))
             elif index == 3:
                 self._show_left_content(getattr(self, "_record_settings_page", None))
-        else:
+        elif index != 4:                  # 设置是独立窗口，取消勾选不折叠左栏
             self._collapse_left_panel()
 
     # ------------------------------------------------------------------
@@ -8958,4 +9121,13 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+        # 窗口关闭后，周期计时器（提示轮换 12 s、自动保存、内存守卫、播放刷新等）
+        # 一律停掉：窗口对象可能还没被销毁，计时器继续派发到已失效的槽会段错误
+        # （整套测试一次跑：前面测试关掉的 MainWindow 的 12 s 提示计时器在后面
+        # 测试里触发，崩在 PyQtSlot::call）。本方法从不 ignore 关闭事件，故可放心停。
+        for _t in self.findChildren(QTimer):
+            try:
+                _t.stop()
+            except RuntimeError:
+                pass
         super().closeEvent(event)

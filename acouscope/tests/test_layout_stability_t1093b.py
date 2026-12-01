@@ -46,6 +46,10 @@ def window(qapp, tmp_path_factory):
     os.environ["HOME"] = str(tmp)
     _cfg.get_data_dir = lambda: tmp
     set_language("zh_CN")
+    # 像素基准（435/578）在「无全局 QSS」下测得；单进程全量时前序测试的
+    # apply_theme 会留下全局 QSS（改 padding → 424/594），此处复位并在收尾还原。
+    old_qss = qapp.styleSheet()
+    qapp.setStyleSheet("")
 
     controller = AppController()
     sr = 8000
@@ -54,6 +58,7 @@ def window(qapp, tmp_path_factory):
     w = MainWindow(controller)
     yield w
     w.close()
+    qapp.setStyleSheet(old_qss)
     _cfg.get_data_dir = old_data_dir
     if old_home is not None:
         os.environ["HOME"] = old_home

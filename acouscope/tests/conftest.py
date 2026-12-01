@@ -352,3 +352,73 @@ def _deterministic_gc_per_test():
     """每测试结束确定性 gc.collect()（收敛 GC 分代时机，缓解 scene use-after-free）。"""
     yield
     _gc.collect()
+
+
+# ---------------------------------------------------------------------------
+# 单进程全量变慢治理（2026-11-28）：模块边界「退役」泄漏窗口，不销毁
+# ---------------------------------------------------------------------------
+# 现象：MainWindow 与其子控件经 lambda/绑定方法互相持有（信号连接槽在 C++ 侧，
+# GC 看不到）→ 测试结束后整窗不释放，每窗约 1100 个控件。单进程 60 个文件即
+# 累积 4 万控件：apply_theme 的 app.setStyleSheet 会重抛光全部已抛光控件
+# （20 窗 3.4 s/次，线性增长），_notify_dynamic 逐个重设样式，泄漏窗里的
+# QTimer 继续占事件循环。
+# 显式 deleteLater 会在 pyqtgraph 场景析构处段错误（见上方教训），故只做
+# 不销毁的退役：hide + 停 QTimer + 从样式表缓存 unpolish + 剪除主题注册表。
+# 不调用 close()：closeEvent 会写设置，而模块收尾时函数级的数据目录隔离已撤销。
+# 在模块边界做（而非每测试），因模块/类级 fixture 会跨测试复用同一窗口。
+import weakref as _weakref
+
+_RETIRED_PROP = "_acouscope_test_retired"
+
+
+def _retire_windows(windows) -> None:
+    from PyQt6.QtCore import QTimer
+    from PyQt6.QtWidgets import QWidget
+
+    retired: set[int] = set()
+    for win in windows:
+        try:
+            if win.property(_RETIRED_PROP):
+                continue
+            win.setProperty(_RETIRED_PROP, True)
+            if win.isVisible():
+                win.hide()
+            for t in win.findChildren(QTimer):
+                t.stop()
+            for w in [win, *win.findChildren(QWidget)]:
+                retired.add(id(w))
+                w.style().unpolish(w)
+        except RuntimeError:  # C++ 对象已销毁
+            continue
+    if not retired:
+        return
+    try:
+        from acouscope.ui import theme as _theme
+    except Exception:
+        return
+    _theme._dynamic[:] = [
+        (ref, b) for ref, b in _theme._dynamic
+        if ref() is not None and id(ref()) not in retired
+    ]
+    kept = []
+    for ref in _theme._callbacks:
+        m = ref()
+        if m is None or id(getattr(m, "__self__", None)) in retired:
+            continue
+        kept.append(ref)
+    _theme._callbacks[:] = kept
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _retire_leaked_windows_per_module():
+    """模块结束时退役本模块新增的顶层窗口（不销毁，避免 pyqtgraph 析构段错误）。"""
+    from PyQt6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    before = _weakref.WeakSet(app.topLevelWidgets() if app is not None else [])
+    yield
+    app = QApplication.instance()
+    if app is None:
+        return
+    _gc.collect()
+    _retire_windows([w for w in app.topLevelWidgets() if w not in before])

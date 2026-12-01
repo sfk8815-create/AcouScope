@@ -388,7 +388,8 @@ def test_auto_update_mount_point(qapp, monkeypatch, tmp_path):
     src = inspect.getsource(mw.MainWindow.showEvent)
     assert "_UPDATE_CHECK_DELAY_MS" in src
     assert "manual=False" in src
-    prior = re.search(r"singleShot\((_[A-Z_]+_DELAY_MS)", src)
+    # 延时挂载改走 call_later(self, 拍数, …)（随主窗销毁，防悬垂回调段错误）
+    prior = re.search(r"call_later\(self, (_[A-Z_]+_DELAY_MS)", src)
     assert prior is not None and prior.group(1) != "_UPDATE_CHECK_DELAY_MS"
     assert src.index("_UPDATE_CHECK_DELAY_MS") > src.index(prior.group(1))
 

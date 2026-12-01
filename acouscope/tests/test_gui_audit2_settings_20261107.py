@@ -136,8 +136,13 @@ def test_m4_real_narrow_column_no_hscroll(base_app):
         assert lbl.width() >= lbl.fontMetrics().horizontalAdvance(lbl.text())
         chips = dlg.chips_a4.chips
         assert all(c.width() > 0 for c in chips), "M4 chip 布局失效（宽 0）"
-        assert len({c.y() for c in chips}) >= 2, (
-            "M4 窄栏 chip 应换行（整行单排是顶宽根因）")
+        # 窄栏 chip 要么换行，要么整行恰好装得下（外壳留白收掉后可装下）；
+        # 关键是不得顶宽视口（上面 hsb == 0 与右缘断言已钉）
+        right_edge = max(c.mapTo(area.viewport(), c.rect().topRight()).x()
+                         for c in chips)
+        assert (len({c.y() for c in chips}) >= 2
+                or right_edge <= area.viewport().width()), (
+            "M4 窄栏 chip 既未换行又越出视口（整行单排顶宽）")
     dlg.close()
 
 

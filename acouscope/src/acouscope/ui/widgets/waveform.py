@@ -18,6 +18,7 @@ from typing import Callable, Optional
 import numpy as np
 import pyqtgraph as pg
 from acouscope.i18n import tr
+from acouscope.ui.deferred import call_later
 from acouscope.ui import theme
 from PyQt6.QtCore import Qt, QPoint, QTimer, pyqtSignal, QSize, QEvent
 from PyQt6.QtGui import (
@@ -525,7 +526,7 @@ class WaveformWidget(QWidget):
         self.toolbar.addWidget(self.btn_zoom_fit)
 
         # Scrub 模式
-        self.btn_scrub = QPushButton("⟿ Scrub")
+        self.btn_scrub = QPushButton(tr("waveform.btn_scrub"))
         self.btn_scrub.setToolTip(tr("waveform.tip_scrub"))
         self.btn_scrub.setCheckable(True)
         self.btn_scrub.setStyleSheet(tool_btn)
@@ -533,7 +534,7 @@ class WaveformWidget(QWidget):
         self.toolbar.addWidget(self.btn_scrub)
 
         # 归一化
-        self.btn_normalize = QPushButton("归一化")
+        self.btn_normalize = QPushButton(tr("waveform.btn_normalize"))
         self.btn_normalize.setToolTip(tr("waveform.tip_normalize"))
         # G9：「归一化」本身即切换语义（tooltip 已写「切换波形归一化显示」），
         # 故设为 checkable，由 _tool_btn_qss 的 :checked 规则给出可见「已开启」态
@@ -552,6 +553,11 @@ class WaveformWidget(QWidget):
         theme.on_theme_change(self._refresh_toolbutton_qss)
         self._refresh_toolbutton_qss()
         self.toolbar.addWidget(self.btn_trim_silence)
+        # 行尾留弹性空白：宽窗口下按钮保持自身宽度（曾被均分拉成约 728 像素长条）
+        self.toolbar.addStretch(1)
+        for _b in (self.btn_zoom_in, self.btn_zoom_out, self.btn_zoom_fit,
+                   self.btn_scrub):
+            _b.setAccessibleName(_b.toolTip())
 
         toolbar_widget = QWidget()
         toolbar_widget.setLayout(self.toolbar)
@@ -972,15 +978,15 @@ class WaveformWidget(QWidget):
         # QTimer.singleShot(0, ...)：待 QMenu.exec 收栈后再弹 popover，
         # 避免在菜单 popup grab 期间再开第二个 popup 被 Qt 立即关闭
         act_add_region.triggered.connect(
-            lambda: QTimer.singleShot(
-                0, lambda: self._add_region_at(click_time, pos))
+            lambda: call_later(
+                self, 0, lambda: self._add_region_at(click_time, pos))
         )
         menu.addAction(act_add_region)
 
         act_add_instant = QAction("添加时间点标注", self)
         act_add_instant.triggered.connect(
-            lambda: QTimer.singleShot(
-                0, lambda: self._add_instant_at(click_time, pos))
+            lambda: call_later(
+                self, 0, lambda: self._add_instant_at(click_time, pos))
         )
         menu.addAction(act_add_instant)
 

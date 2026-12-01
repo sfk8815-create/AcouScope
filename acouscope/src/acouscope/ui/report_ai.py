@@ -25,6 +25,7 @@ from typing import Iterable, Mapping
 from PyQt6.QtCore import QThread, pyqtSignal
 
 from acouscope.ai import interpreter
+from acouscope.i18n import tr
 
 # 用户消息尾部的固定指令（令书 M-2 给定措辞·纯静态文本）
 _INSTRUCTION = "请就上述声学分析结果给出简明技术解读。"
@@ -33,6 +34,12 @@ _SYSTEM_PROMPT = (
     "你是声学分析助手。请基于用户提供的分析结果摘要，"
     "给出简明、客观的技术解读；只依据所给信息，不要编造数据。"
 )
+
+
+def _missing_engine(rt) -> bool:
+    """受管运行时启动失败是否因「引擎程序未安装」（桩对象无该属性 → False）。"""
+    err = getattr(rt, "last_error", "")
+    return isinstance(err, str) and "未找到内置引擎组件" in err
 
 
 def _mapping_lines(data: Mapping[str, object] | None) -> list[str]:
@@ -155,6 +162,9 @@ class ReportAiWorker(QThread):
                         if rt.state != "ready" and not rt.start(
                                 llama_models.model_path(info.model_id),
                                 timeout=180.0):
+                            if _missing_engine(rt):
+                                self.failed.emit(tr("components.missing.engine"))
+                                return
                             self.failed.emit(
                                 "本地引擎启动失败。可在「设置-AI」重试，"
                                 "或一键切换远程模型。")
@@ -164,6 +174,9 @@ class ReportAiWorker(QThread):
                         rt = get_runtime()
                         if rt.state != "ready" and not rt.start(
                                 timeout=30.0):
+                            if _missing_engine(rt):
+                                self.failed.emit(tr("components.missing.engine"))
+                                return
                             self.failed.emit(
                                 "本地引擎启动失败。可在「设置-AI」重试下载"
                                 "模型，或一键切换远程模型。")

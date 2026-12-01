@@ -217,6 +217,10 @@ def _tickset_to_pgticks(ts: TickSet) -> list:
     return [majors, minors]
 
 
+#: 时间底轴相邻主标签之间的最小额外留白（像素）
+TIME_AXIS_GAP_PX = 40
+
+
 class AudacityTimeAxis(pg.AxisItem):
     """底轴：刻度由 nice_ticks 生成（Audacity 风格），随视图变化自动重算。
 
@@ -257,7 +261,9 @@ class AudacityTimeAxis(pg.AxisItem):
             from PyQt6.QtGui import QFontMetrics
 
             fm = QFontMetrics(self.font())
-            ts = best_tickset(float(x0), float(x1), pixel_width, fm, format_seconds)
+            # 时间轴标签留宽一些（实机 2560 宽屏曾 0.1 s 一个标签、密成一片）
+            ts = best_tickset(float(x0), float(x1), pixel_width, fm, format_seconds,
+                              gap_px=TIME_AXIS_GAP_PX)
         except Exception:
             # 字体度量不可用（无 QGuiApplication 等）→ 旧口径回退
             ts = nice_ticks(float(x0), float(x1), pixel_width, self._min_label_px)

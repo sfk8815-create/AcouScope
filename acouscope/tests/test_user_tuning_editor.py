@@ -198,9 +198,11 @@ def test_save_current_bad_degrees(editor):
     editor.tuningTemplateNameEdit.setText("bad_degrees_test")
     editor.tuningTemplateSourceEdit.setText("test")
     editor.tuningTemplateDegreesEdit.setPlainText("garbage")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as ei:
         editor.save_current()
-    assert "err" in editor.tuningTemplateStatus.text().lower() or "parse" in editor.tuningTemplateStatus.text().lower()
+    # 与语言无关：单进程全量时前序测试可能留下非英文界面语言
+    expected = tr("tuning.user.err_bad").format(error=str(ei.value))
+    assert editor.tuningTemplateStatus.text() == expected
 
 
 def test_import_scl_success(editor, monkeypatch, tmp_path):

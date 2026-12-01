@@ -64,7 +64,8 @@ class RecordSettingsDialog(QWidget):
     def __init__(self, parent=None, current_rate: int = 44100):
         super().__init__(parent)
         self.setWindowTitle(tr("record_settings.title"))
-        self.setMinimumWidth(460)
+        # 嵌在左栏里用，宽度随栏走；固定 460 会在窄栏里撑出横向滚动条、把「取消」裁掉
+        self.setMinimumWidth(0)
 
         layout = QVBoxLayout(self)
         layout.setSpacing(10)
@@ -76,7 +77,7 @@ class RecordSettingsDialog(QWidget):
 
         row_path = QHBoxLayout()
         self.edit_dir = QLineEdit()
-        self.btn_browse = QPushButton("浏览...")
+        self.btn_browse = QPushButton(tr("record_settings.btn_browse"))
         self.btn_browse.clicked.connect(self._on_browse)
         row_path.addWidget(self.edit_dir, stretch=1)
         row_path.addWidget(self.btn_browse)
@@ -94,15 +95,15 @@ class RecordSettingsDialog(QWidget):
         for name, (_, _, _) in RECORD_FORMATS.items():
             self.cmb_format.addItem(name, name)
         self.cmb_format.currentIndexChanged.connect(self._on_format_changed)
-        form.addRow("格式", self.cmb_format)
+        form.addRow(tr("record_settings.format"), self.cmb_format)
 
         self.cmb_depth = QComboBox()
-        form.addRow("采样深度", self.cmb_depth)
+        form.addRow(tr("record_settings.depth"), self.cmb_depth)
 
         self.cmb_rate = QComboBox()
         for r in RATE_OPTIONS:
             self.cmb_rate.addItem(f"{r/1000:g} kHz", r)
-        form.addRow("采样率", self.cmb_rate)
+        form.addRow(tr("record_settings.rate"), self.cmb_rate)
 
         layout.addLayout(form)
 
@@ -125,16 +126,46 @@ class RecordSettingsDialog(QWidget):
 
         # 自定义按钮行（非模态面板：宿主决定开合，面板不自关）
         row_buttons = QHBoxLayout()
-        self.btn_start = QPushButton("开始录音")
-        self.btn_cancel = QPushButton("取消")
+        self.btn_start = QPushButton(tr("record_settings.btn_start"))
+        self.btn_cancel = QPushButton(tr("record_settings.btn_cancel"))
         self.btn_start.clicked.connect(self._on_accept)
         self.btn_cancel.clicked.connect(self._on_cancel)
         row_buttons.addWidget(self.btn_start)
         row_buttons.addWidget(self.btn_cancel)
         layout.addLayout(row_buttons)
 
+        # 无输入设备时：提前说明并禁用「开始录音」（原先要点了才提示失败）
+        self.lbl_no_input = QLabel(tr("record_settings.no_input"))
+        self.lbl_no_input.setWordWrap(True)
+        style_when_theme(self.lbl_no_input,
+                         lambda c: f"color: {c['text_sub']};")
+        layout.addWidget(self.lbl_no_input)
+        self.refresh_input_availability()
+
         self._accepted = False
         self._init_defaults(current_rate)
+
+    # ------------------------------------------------------------------
+    # 输入设备可用性
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def has_input_device() -> bool:
+        """系统里是否至少有一个音频输入设备（查询失败按「有」处理，不误拦）。"""
+        try:
+            from PyQt6.QtMultimedia import QMediaDevices
+            return len(QMediaDevices.audioInputs()) > 0
+        except Exception:
+            return True
+
+    def refresh_input_availability(self) -> None:
+        ok = self.has_input_device()
+        self.btn_start.setEnabled(ok)
+        self.lbl_no_input.setVisible(not ok)
+
+    def showEvent(self, event):  # noqa: N802 (Qt 命名)
+        super().showEvent(event)
+        self.refresh_input_availability()   # 每次打开都重查（期间可能插上了麦克风）
 
     # ------------------------------------------------------------------
     # 初始化与联动

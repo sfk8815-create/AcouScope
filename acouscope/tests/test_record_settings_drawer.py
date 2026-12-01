@@ -23,6 +23,14 @@ UI = pathlib.Path(__file__).resolve().parents[1] / "src" / "acouscope" / "ui"
 from tests._pin_baselines import MAINWINDOW_QMESSAGEBOX_CONFIRM_COUNT
 
 
+@pytest.fixture(autouse=True)
+def _has_input_device(monkeypatch):
+    """本档测的是「开始录音 → 接受 / 校验 / 退栏」流程，与机器上有没有麦克风无关：
+    固定为「有输入设备」，否则无设备的测试机上「开始录音」被禁用、流程测不到。"""
+    monkeypatch.setattr(RecordSettingsDialog, "has_input_device",
+                        staticmethod(lambda: True))
+
+
 class _FakeRecorder:
     """录音器替身：只记 start 次数与运行态（判据 2「录音真启动」探针）。"""
 

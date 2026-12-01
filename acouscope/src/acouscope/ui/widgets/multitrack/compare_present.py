@@ -293,6 +293,9 @@ class ComparePresentWidget(QWidget):
         self.lbl_hint.setObjectName("compareHint")
         self.lbl_hint.setWordWrap(True)
         outer.addWidget(self.lbl_hint)
+        # 工具栏与提示钉在顶部：下面的空间整块留给自绘图区。原先没有弹性项，
+        # 布局把工具栏摆到竖直正中，图区只剩下半截（实机巡检 M5）
+        outer.addStretch(1)
         self.setMinimumHeight(sp["xxl"] * 4)
         self.setMouseTracking(True)
         self._hover_overlay = QLabel(self)

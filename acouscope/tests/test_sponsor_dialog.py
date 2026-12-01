@@ -415,7 +415,7 @@ class TestStartupWiring:
 
     def test_trigger_staggered_after_restore_prompt(self):
         restore_at = _MAIN_WINDOW_SRC.index(
-            "QTimer.singleShot(0, self._prompt_restore_autosave)"
+            "call_later(self, 0, self._prompt_restore_autosave)"  # 随主窗销毁的延时回调
         )
         sponsor_at = _MAIN_WINDOW_SRC.index("self._maybe_show_sponsor_dialog)")
         assert sponsor_at > restore_at, "赞助致谢框判定须排在恢复确认之后（错峰）"

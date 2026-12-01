@@ -23,10 +23,10 @@ def mcp_config_dir(tmp_path, monkeypatch):
 
 
 def test_settings_dialog_six_tabs_with_mcp_group(qapp, mcp_config_dir):
-    """判据 1a (REWORK-4)：nav_list.count()==6、stack.count()==6，MCP 嵌于通用页。"""
+    """判据 1a (REWORK-4)：nav.count()==8、stack.count()==8（第 7、8 页为「组件与模型」「关于」），MCP 嵌于通用页。"""
     dlg = SettingsDialog(parent=None)
-    assert dlg.nav_list.count() == 6, f"预期 6 个 tab，实际 {dlg.nav_list.count()}"
-    assert dlg.stack.count() == 6, f"预期 stack 6，实际 {dlg.stack.count()}"
+    assert dlg.nav.count() == 8, f"预期 8 个 tab，实际 {dlg.nav.count()}"
+    assert dlg.stack.count() == 8, f"预期 stack 8，实际 {dlg.stack.count()}"
 
     # MCP 控件应位于通用页（第 0 项）内
     general_page = dlg.stack.widget(0)

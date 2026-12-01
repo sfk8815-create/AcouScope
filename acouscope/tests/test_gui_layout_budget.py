@@ -463,7 +463,7 @@ def test_canvas_keeps_floor_with_both_panels(main_window, qapp):
 def test_side_pages_mutex_one_left_one_right(main_window, qapp):
     """A4：连开左栏 2 页 + 右栏 2 页 → 可见面板数 == 2（1 左 1 右），末页为当前页。"""
     win = main_window
-    win._activate_settings_tab()                    # 左 1：设置
+    win._show_left_content(win._manual_page)        # 左 1：用户手册（设置已是独立窗口）
     win._show_left_content(win._quickstart_page)    # 左 2：快速入门
     win._show_right_content(win.inspector_panel)    # 右 1：检查器
     win._activate_ai_tab()                          # 右 2：AI 释图

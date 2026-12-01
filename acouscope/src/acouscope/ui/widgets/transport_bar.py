@@ -147,6 +147,11 @@ class _ClockLabel(QLabel):
         self.updateGeometry()
         self._apply_elide()
 
+    def compact_need(self) -> int:
+        """紧凑格式完整显示所需宽度（含左右内边距）。"""
+        text = _compact_transport_clock(self._full_text)
+        return self.fontMetrics().horizontalAdvance(text) + 20
+
     def set_full_text(self, text: str) -> None:
         self._full_text = text
         self._apply_elide()
@@ -165,6 +170,34 @@ class _ClockLabel(QLabel):
         super().resizeEvent(event)
         self._apply_elide()
 
+    def text_fits(self) -> bool:
+        """当前文本按控件字号能否完整放下（放不下时 paintEvent 会缩字号绘制）。"""
+        self.ensurePolished()          # 字号来自样式表：先套样式再量
+        return self.fontMetrics().horizontalAdvance(super().text()) <= max(1, self.width() - 4)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 (override)
+        """紧凑格式在大号字 + 窄条下仍放不下时：按比例缩小字号整句画出，
+        两个读数都保留、不被两头裁掉；也不抬最小宽去挤采样率 / 速率下拉
+        （实机巡检：曾裁成「)0.000 / 00:08.」，抬宽后又把「44k」挤成「4」）。"""
+        if self.text_fits():
+            super().paintEvent(event)
+            return
+        from PyQt6.QtGui import QPainter
+        p = QPainter(self)
+        f = self.font()
+        need = self.fontMetrics().horizontalAdvance(super().text())
+        avail = max(1, self.width() - 4)
+        size = f.pointSizeF() if f.pointSizeF() > 0 else float(f.pixelSize())
+        scale = max(0.55, avail / float(max(1, need)))
+        if f.pointSizeF() > 0:
+            f.setPointSizeF(size * scale)
+        else:
+            f.setPixelSize(max(6, int(size * scale)))
+        p.setFont(f)
+        p.setPen(self.palette().color(self.foregroundRole()))
+        p.drawText(self.rect(), int(self.alignment()), super().text())
+        p.end()
+
     def _apply_elide(self) -> None:
         """L2：任何档位都不以省略号挖空时钟；宽度不足退到无损紧凑格式。
 
@@ -172,14 +205,17 @@ class _ClockLabel(QLabel):
         挖成「00:00:0…:08.000」，两端读数不可辨。改为「放得下用全量、放不下
         用紧凑」，省略号路径整体移除。
         """
+        avail = max(40, self.width() - 4)
+        self.ensurePolished()          # 字号来自样式表（h3）：未套样式时量出的宽偏小
+        fm = self.fontMetrics()
         if self._compact:
             text = _compact_transport_clock(self._full_text)
         else:
-            avail = max(40, self.width() - 4)
-            if self.fontMetrics().horizontalAdvance(self._full_text) <= avail:
+            if fm.horizontalAdvance(self._full_text) <= avail:
                 text = self._full_text
             else:
                 text = _compact_transport_clock(self._full_text)
+        self.setToolTip(self._full_text)
         if super().text() != text:
             super().setText(text)
 
@@ -387,6 +423,11 @@ class TransportBar(QWidget):
         # 与原 toolbar 一致的高度上限
         self.setMaximumHeight(30)
 
+        # 符号按钮（⏮ ▶ ■ ⏭ ● ⟳）给读屏一个可读的名字（取各自提示文案）
+        for _b in (self.btn_skip_start, self.btn_play, self.btn_stop,
+                   self.btn_skip_end, self.btn_record, self.btn_loop):
+            _b.setAccessibleName(_b.toolTip())
+
     # ------------------------------------------------------------------
     # 窄态折叠（D1 附带：条宽 < 760 时收起输入设备名）
     # ------------------------------------------------------------------
@@ -436,6 +477,30 @@ class TransportBar(QWidget):
         except Exception:  # noqa: BLE001 — 宽度自适应永不抛
             pass
 
+    def _wide_need(self) -> int:
+        """宽态所需总宽（各可见控件建议宽 + 速率读数 + 全量时钟 + 间距）。"""
+        lay = QWidget.layout(self)
+        sp = lay.spacing() if lay.spacing() >= 0 else 6
+        m = lay.contentsMargins()
+        total = m.left() + m.right()
+        n = 0
+        for i in range(lay.count()):
+            item = lay.itemAt(i)
+            w = item.widget()
+            if w is None:
+                total += item.sizeHint().width()
+                continue
+            if w is self.slider_position:
+                total += 120                       # 进度条保底
+            elif w is self.lbl_current_time:
+                w.ensurePolished()
+                total += w.fontMetrics().horizontalAdvance(w._full_text) + 20
+            elif w in (self.lbl_speed_label, self.lbl_speed_readout) or not w.isHidden():
+                w.ensurePolished()
+                total += max(w.sizeHint().width(), w.minimumWidth())
+            n += 1
+        return total + sp * max(0, n - 1)
+
     def resizeEvent(self, event) -> None:  # noqa: N802 (override)
         super().resizeEvent(event)
         self._apply_compact(self.width())
@@ -446,7 +511,9 @@ class TransportBar(QWidget):
         优先级：设备选择器 > 播放/录音按钮 > 时间读数 > 速率读数。
         窗口极窄时时间读数以中部省略显示，控件本身仍在位。
         """
-        want_wide = width >= _COMPACT_W
+        # 宽态要真放得下：全量时钟 + 速率读数 + 其余控件的建议宽（大号字下 760 不够，
+        # 实机 820 宽时采样率被挤成「44」、时钟两头被裁）
+        want_wide = width >= max(_COMPACT_W, self._wide_need())
         for widget in (self.lbl_speed_label, self.lbl_speed_readout):
             if want_wide and widget.isHidden():
                 widget.show()
@@ -493,6 +560,8 @@ class TransportBar(QWidget):
         self.btn_play.blockSignals(True)
         self.btn_play.setChecked(playing)
         self.btn_play.setText("⏸" if playing else "▶")
+        self.btn_play.setAccessibleName(
+            tr("transport.tip_pause") if playing else tr("transport.tip_play"))
         self.btn_play.blockSignals(False)
 
     def set_record_button_state(self, recording: bool):

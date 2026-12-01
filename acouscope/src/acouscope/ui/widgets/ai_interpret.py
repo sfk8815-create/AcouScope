@@ -76,6 +76,8 @@ from acouscope.ai.prompts import (
     build_context,  # noqa: F401
 )
 from acouscope.i18n import tr
+from acouscope.ui.deferred import call_later
+from acouscope.system import components as _comp
 from acouscope.ui.theme import TOKENS, style_when_theme, ui_mono_family_qss
 from acouscope.ui.widgets.toast import show_toast
 from acouscope.utils.config import data_dir_candidates
@@ -555,6 +557,12 @@ def _advice_for_kind(kind: str | None) -> str:
     return tr("ai_panel.advice_local")
 
 
+def _engine_binary_missing(rt) -> bool:
+    """受管运行时启动失败的原因是否为「引擎程序未安装」（桩对象无该属性 → False）。"""
+    err = getattr(rt, "last_error", "")
+    return isinstance(err, str) and "未找到内置引擎组件" in err
+
+
 def friendly_error(exc, kind: str | None = None) -> str:
     """失败原因友好文案（AT-407；T-1020 B 分类重写，纯函数可单测，绝不抛异常）。
 
@@ -920,6 +928,10 @@ class _InterpretWorker(QThread):
                     if rt.state != "ready" and not rt.start(
                             llama_models.model_path(info.model_id),
                             timeout=180.0):
+                        if _engine_binary_missing(rt):
+                            self.failed.emit(_comp.MISSING_ENGINE_MSG
+                                             + ":llama_cpp")
+                            return
                         self.failed.emit(
                             "本地引擎启动失败。可在「设置-AI」重试，"
                             "或一键切换远程模型。"
@@ -930,6 +942,10 @@ class _InterpretWorker(QThread):
                     from acouscope.ai.ollama_runtime import get_runtime
                     rt = get_runtime()
                     if rt.state != "ready" and not rt.start(timeout=30.0):
+                        if _engine_binary_missing(rt):
+                            self.failed.emit(_comp.MISSING_ENGINE_MSG
+                                             + ":ollama")
+                            return
                         self.failed.emit(
                             "本地引擎启动失败。可在「设置-AI」重试下载模型，"
                             "或一键切换远程模型。"
@@ -1260,6 +1276,8 @@ class AIInterpretDialog(QWidget):
     #: T-1011 建立、T-1018 改为只读；T-1020 D2 恢复发出：**仅**在顶部切档
     #: （写入 ai_v2.source 单键）后发出，供宿主刷新 设置-AI 面板档位（双向同步）。
     config_changed = pyqtSignal()
+    #: 本地 AI 引擎未安装 → 请求宿主打开 设置 › 组件与模型（参数 = 组件 id）
+    components_requested = pyqtSignal(str)
 
     def __init__(
         self,
@@ -1648,7 +1666,7 @@ class AIInterpretDialog(QWidget):
             self._follow_bottom = True
             self._apply_scroll_bottom()
             try:
-                QTimer.singleShot(0, self._apply_scroll_bottom)
+                call_later(self, 0, self._apply_scroll_bottom)
             except Exception:
                 pass
 
@@ -2653,6 +2671,17 @@ class AIInterpretDialog(QWidget):
 
     def _on_failed(self, msg: str):
         self._busy(False)
+        # 引擎程序未安装：对话流内给明确去向并请求宿主跳到组件页（不弹「切远程」模态）
+        if msg.startswith(_comp.MISSING_ENGINE_MSG):
+            cid = msg.split(":")[-1]
+            if self._chat_messages and self._chat_messages[-1]["role"] == "user":
+                self._chat_messages.pop()
+            bubble = self._status_bubble()
+            bubble.text_view.setPlainText(tr("components.missing.engine"))
+            bubble.sync_height()
+            self._scroll_to_bottom()
+            self.components_requested.emit(cid)
+            return
         # 首轮（释图）失败 → 可弹一键切远程；追问失败只给对话流内出路
         first_send = (self._turn == 1)
         # 撤销未获回复的提问，保持历史一致

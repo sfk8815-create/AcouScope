@@ -53,7 +53,9 @@ def find_llama_binary() -> str | None:
     顺序：① 环境变量 ACOUSECOPE_LLAMA_BIN（非空且存在可执行）
     ② PyInstaller 打包目录 sys._MEIPASS/"llama-server"（仅 frozen 时）
     ③ 开发模式 <包根>/resources/bin/llama-server（参照 ffmpeg 内置位置）
-    ④ shutil.which("llama-server")。
+    ④ 用户数据目录 <data>/engines/llama_cpp/current/llama-server
+    （设置 › 组件与模型 下载的位置）
+    ⑤ shutil.which("llama-server")。
     """
     candidates: list[str] = []
     env_bin = os.environ.get("ACOUSECOPE_LLAMA_BIN", "").strip()
@@ -62,6 +64,8 @@ def find_llama_binary() -> str | None:
     if hasattr(sys, "_MEIPASS"):
         candidates.append(str(Path(sys._MEIPASS) / "llama-server"))
     candidates.append(str(_DEV_LLAMA_BIN))
+    candidates.append(str(get_data_dir() / "engines" / "llama_cpp"
+                          / "current" / "llama-server"))
 
     def _usable(p: str) -> bool:
         return os.path.isfile(p) and os.access(p, os.X_OK)
@@ -196,13 +200,26 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _exe_path_of(pid: int) -> str | None:
-    """进程可执行文件路径（Linux /proc → ps 兜底）；取不到返回 None。"""
+    """进程可执行文件路径（Linux /proc → macOS libproc → ps 兜底）；取不到返回 None。"""
     proc = Path(f"/proc/{pid}/exe")
     try:
         if proc.exists():
             return os.readlink(proc)
     except Exception:
         pass
+    # macOS：直接调系统库 proc_pidpath，不起子进程（受限环境里 ps 可能被禁）
+    if sys.platform == "darwin":
+        try:
+            import ctypes
+            import ctypes.util
+
+            lib = ctypes.CDLL(ctypes.util.find_library("proc") or "libproc.dylib")
+            buf = ctypes.create_string_buffer(4096)
+            n = lib.proc_pidpath(int(pid), buf, ctypes.c_uint32(4096))
+            if n > 0:
+                return buf.value.decode("utf-8", errors="replace")
+        except Exception:
+            pass
     try:
         out = subprocess.run(
             ["ps", "-p", str(pid), "-o", "comm="],

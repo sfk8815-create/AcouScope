@@ -47,8 +47,15 @@ from PyQt6.QtWidgets import (
 
 from acouscope.ai.interpreter import PROVIDERS
 from acouscope.i18n import tr, available_languages
+from acouscope.ui.deferred import call_later
 from acouscope.ui import theme
 from acouscope.ui.widgets.param_spin import ParamSpinBox
+from acouscope.ui.widgets.settings_shell import (
+    SettingRow,
+    SettingsSection,
+    ToggleSwitch,
+    transparent_containers,
+)
 from acouscope.ui.shortcuts import display_key, unmap_key
 from acouscope.ui.widgets.toast import show_toast
 
@@ -522,11 +529,50 @@ class _EngineUpdateWorker(QObject):
         self.done.emit(code, version or "")
 
 
+class _PageForm:
+    """把旧的 ``form.addRow(...)`` 调用转成「分组卡片 + 设置行」。
+
+    * ``section(标题)`` 开一张新卡片，后续 addRow 都进这张卡；
+    * ``addRow("文字", 控件)`` → 一行 SettingRow（左名称右控件）；
+    * ``addRow("", 控件)`` / ``addRow(控件)`` → 控件整行放入卡片。
+    控件对象、属性名与信号接线一律不动，只改摆放。
+    """
+
+    def __init__(self, page_layout):
+        self.page = page_layout
+        self.sec: SettingsSection | None = None
+
+    def section(self, title: str = "", description: str = "") -> SettingsSection:
+        self.sec = SettingsSection(title, description)
+        self.page.addWidget(self.sec)
+        return self.sec
+
+    def setSpacing(self, _n: int) -> None:  # 兼容旧调用
+        pass
+
+    def addRow(self, a, b=None) -> None:
+        if self.sec is None:
+            self.section()
+        if b is None:
+            w = a
+        elif isinstance(a, str) and not a:
+            w = b
+        else:
+            text = a.text() if isinstance(a, QLabel) else str(a)
+            self.sec.add_row(SettingRow(text, b))
+            return
+        if isinstance(w, QWidget):
+            self.sec.add_row(w)
+        else:                                  # QLayout
+            self.sec.body.addLayout(w)
+
+
 class SettingsDialog(QWidget):
     """统一设置面板（QWidget，装入右栏内容页；非模态）。"""
 
     applied = pyqtSignal()    # 点击「应用」：调用方读取取值方法并持久化
     cancelled = pyqtSignal()  # 未应用即关闭：调用方回滚预览（如主题）
+    check_updates_requested = pyqtSignal()  # 「关于」页点检查更新：由主窗口接管
 
     # T-1001：图标风格缩略预览（下拉项与预览行共用的代表图标名 / 位图边长）
     _ICON_PREVIEW_NAMES = ("play", "stop", "record", "settings")
@@ -606,98 +652,98 @@ class SettingsDialog(QWidget):
         area.setWidget(page)
         return area
 
+    #: 页序（= QStackedWidget 序）→ (导航标题键, 副标题键)。页序保持不变，
+    #: 新页只追加在末尾；导航里的分组与先后顺序由 _NAV_GROUPS 另行决定。
+    _PAGES = (
+        ("settings.tab.general", "settings.page.general.sub"),
+        ("settings.tab.audio_device", "settings.page.audio_device.sub"),
+        ("settings.tab.ai", "settings.page.ai.sub"),
+        ("settings.tab.interface", "settings.page.interface.sub"),
+        ("settings.tab.shortcuts", "settings.page.shortcuts.sub"),
+        ("settings.tab.export", "settings.page.export.sub"),
+        ("settings.tab.components", "settings.page.components.sub"),
+        ("settings.tab.about", "settings.page.about.sub"),
+    )
+    _NAV_GROUPS = (
+        ("settings.group.prefs", (0, 3, 1, 5, 4)),
+        ("settings.group.smart", (2,)),
+        ("settings.group.system", (6, 7)),
+    )
+
+    #: 面板宽度达到此值才显示左侧分组导航（含搜索）；窄于此值用顶部下拉。
+    _NAV_WIDE_MIN = 640
+
     def _build_ui(self):
+        from acouscope.ui.widgets.settings_shell import PageHeader, SettingsNav
+
         layout = QVBoxLayout(self)
         layout.setSpacing(8)
 
-        # T-1013：两栏 = 左导航列表（竖排标签，水平可读）+ 右内容页栈。
-        # 选型：原生 QTabWidget West 离屏实测 tab 文本被旋转、tab 高度随文本
-        # 长度起伏（呈现不满足，触需求说明自绘回退条件）；改用 QListWidget +
-        # QStackedWidget，选中态沿用全局 QSS 语义色（theme QListWidget 段）。
-        # 六个 tab 页构建顺序/内容零改动（仅承载容器由 QTabWidget 换 stack）。
+        # 两栏 = 左：分组导航（含搜索）；右：页头 + 卡片 + 内容页栈。
+        # 页序（stack 序）与旧版一致，switch_to_tab 的名字 → 页序映射不变。
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(0)
+        body.setSpacing(theme.TOKENS["spacing"]["md"])
 
-        self.nav_list = QListWidget()
-        self.nav_list.setObjectName("settingsNavList")
-        # A1：显式图标尺寸（≤24）——默认 -1 时 20×20 图标与文字互压、行距塌为 0
-        self.nav_list.setIconSize(QSize(20, 20))
-        self.nav_list.setSizeAdjustPolicy(
-            QAbstractScrollArea.SizeAdjustPolicy.AdjustToContents
-        )
-        # A1：内容超高/超宽时允许滚动，不得裁切（AlwaysOff 会把末项直接切掉）
-        self.nav_list.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAsNeeded
-        )
-        self.nav_list.setVerticalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAsNeeded
-        )
-        self.nav_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.nav_list.setUniformItemSizes(True)
-        self.nav_list.currentRowChanged.connect(self._on_nav_row_changed)
-
-        # T-1109 IM-31：导航项字号 +1pt、行高增大（走 QSS 语义色·禁 hex/px）
-        nav_font = self.nav_list.font()
-        nav_font.setPointSize(nav_font.pointSize() + 1)
-        self.nav_list.setFont(nav_font)
+        self.nav = SettingsNav()
+        self.nav.setObjectName("settingsNav")
+        self.nav.pageChanged.connect(self._on_nav_page_changed)
 
         self.stack = QStackedWidget()
         self.stack.setObjectName("settingsPages")
-        # H1b：内容栈不再把「最宽页」的最小宽传播到面板级。
-        # QStackedLayout 的最小宽 = 各页最小宽的并集（实测音频设备页最高），
-        # 窄侧栏下整个面板被顶宽 → 页内容越界被裁（1000×728 实测面板最小宽
-        # 远大于侧栏可用宽）。修法：栈自身最小宽归零 + 每页套一层
-        # QScrollArea（见 _wrap_page），页过宽时由该页自身出横向滚动条，
-        # 属「可滚动」而非「被裁」。
+        # H1b：内容栈不再把「最宽页」的最小宽传播到面板级（见 _wrap_page）：
+        # 栈自身最小宽归零 + 每页套一层 QScrollArea，页过宽时由该页自身出横向滚动条。
         self.stack.setMinimumWidth(0)
-        for title, builder, icon_name in (
-            (tr("settings.tab.general"), self._build_general_tab, "settings"),
-            (tr("settings.tab.audio_device"), self._build_audio_device_tab, "audio_device"),
-            (tr("settings.tab.ai"), self._build_ai_tab, "ai"),
-            (tr("settings.tab.interface"), self._build_interface_tab, None),
-            (tr("settings.tab.shortcuts"), self._build_shortcuts_tab, None),
-            (tr("settings.tab.export"), self._build_export_tab, None),
-        ):
-            item = QListWidgetItem(title)
-            if icon_name:
-                item.setIcon(theme.get_icon(icon_name))
-            self.nav_list.addItem(item)
-            self.stack.addWidget(self._wrap_page(builder()))
-
-        # A1：显式行高（≥28）：默认 delegate 只给 16 像素，20×20 图标会溢出到相邻项
-        # （真机「图标与文字互相重叠、行距为 0」）。宽度沿用文本列宽，不额外撑大
-        # 导航列；颜色仍走 theme 令牌（此处不写任何色值 / QSS 长度字面量）。
-        nav_text_w = self.nav_list.sizeHintForColumn(0)
-        for row in range(self.nav_list.count()):
-            self.nav_list.item(row).setSizeHint(QSize(nav_text_w, 32))
-
-        # 导航列下限 = 文本列宽 + 图标宽 + 左右边框内边距（原公式漏算图标宽，
-        # 图标挤占文本使长标签被省略号截断）；AdjustToContents 只给偏好不给下限。
-        self.nav_list.setMinimumWidth(
-            self.nav_list.sizeHintForColumn(0)
-            + self.nav_list.iconSize().width()
-            + 2 * self.nav_list.frameWidth()
+        builders = (
+            self._build_general_tab, self._build_audio_device_tab,
+            self._build_ai_tab, self._build_interface_tab,
+            self._build_shortcuts_tab, self._build_export_tab,
+            self._build_components_tab, self._build_about_tab,
         )
+        self._page_titles: dict[int, str] = {}
+        #: (页列布局, 卡片布局)：极窄侧栏时收掉留白，把宽度让给内容
+        self._shell_margins: list = []
+        for idx, ((title_key, sub_key), builder) in enumerate(
+                zip(self._PAGES, builders)):
+            title = tr(title_key)
+            self._page_titles[idx] = title
+            content = QWidget()
+            col = QVBoxLayout(content)
+            m = theme.TOKENS["spacing"]["xs"]
+            col.setContentsMargins(m, m, m, m)
+            col.setSpacing(theme.TOKENS["spacing"]["md"])
+            col.addWidget(PageHeader(title, tr(sub_key)))
+            page = builder()
+            transparent_containers(page)
+            col.addWidget(page)
+            col.addStretch(1)
+            self._shell_margins.append((col, None))
+            self.stack.addWidget(self._wrap_page(content))
 
-        # H9：窄态折叠导航下拉。6 项文案逐字取自 nav_list 的 item(i).text()
-        # （禁另写硬编码文案，故参数区无中文字面量）。默认隐藏；由
-        # resizeEvent 按面板宽度在「左导航双栏」与「顶部下拉」间切换。
+        for group_key, pages in self._NAV_GROUPS:
+            self.nav.add_group(tr(group_key))
+            for pg in pages:
+                self.nav.add_page(pg, self._page_titles[pg])
+        self.nav.set_search_index(self._collect_search_index())
+        # 导航固定宽（取标题最宽者与搜索框的较大值），不随内容区拉伸
+        self.nav.setFixedWidth(max(self.nav.list.sizeHintForColumn(0), 200)
+                               + 2 * theme.TOKENS["spacing"]["lg"])
+
+        # H9：窄态折叠导航下拉。文案逐字取自页标题；默认隐藏，由 resizeEvent
+        # 按面板宽度在「左导航双栏」与「顶部下拉」间切换。下拉序 = 页序。
         self.nav_combo = QComboBox()
         self.nav_combo.setObjectName("settingsNavCombo")
-        for i in range(self.nav_list.count()):
-            self.nav_combo.addItem(self.nav_list.item(i).text())
+        for i in range(self.stack.count()):
+            self.nav_combo.addItem(self._page_titles[i])
         self.nav_combo.setVisible(False)
         # 填充完毕再接线：避免构造期首项引发的 currentIndexChanged 回调。
         self.nav_combo.currentIndexChanged[int].connect(
             self._on_nav_combo_changed)
 
-        body.addWidget(self.nav_list)
+        body.addWidget(self.nav)
         body.addWidget(self.stack, 1)
-        # 置于 layout 中页头与 body 之间（内容栈上方）：窄态下拉顶替左栏，
-        # 隐藏 nav_list 后 body 内只剩 stack，宽度交还内容区。
         layout.addWidget(self.nav_combo)
-        layout.addLayout(body)
+        layout.addLayout(body, 1)
 
         btn_row = QHBoxLayout()
         btn_row.addStretch(1)
@@ -709,6 +755,68 @@ class SettingsDialog(QWidget):
         btn_row.addWidget(self.btn_close)
         layout.addLayout(btn_row)
 
+        self.nav.set_current_page(0)
+
+    def _collect_search_index(self) -> dict[int, str]:
+        """各页全部可见文案（标签 / 按钮 / 复选框 / 分组名 / 提示）拼成搜索语料。"""
+        out: dict[int, str] = {}
+        for i in range(self.stack.count()):
+            page = self.stack.widget(i)
+            parts: list[str] = []
+            for w in page.findChildren(QWidget):
+                for getter in ("text", "title", "toolTip", "placeholderText"):
+                    fn = getattr(w, getter, None)
+                    if callable(fn):
+                        try:
+                            t = fn()
+                        except Exception:
+                            continue
+                        if isinstance(t, str) and t.strip():
+                            parts.append(t.strip())
+            out[i] = " ".join(parts)
+        return out
+
+    def _build_about_tab(self) -> QWidget:
+        """「关于」页：版本 / 许可 / 平台 / 检查更新（更新流程由主窗口接管）。"""
+        import platform as _platform
+        from acouscope import __app_name__, __version_display__
+        from acouscope import state as _app_state
+
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(theme.TOKENS["spacing"]["md"])
+
+        sec_info = SettingsSection(f"{__app_name__}  {__version_display__}")
+        sec_info.add_row(SettingRow(tr("settings.about.license"),
+                                    QLabel("GPL-3.0-only")))
+        sec_info.add_row(SettingRow(
+            tr("settings.about.platform"),
+            QLabel(f"{_platform.system()} {_platform.machine()}")))
+        lay.addWidget(sec_info)
+
+        sec_upd = SettingsSection(tr("settings.section.updates"))
+        # C·2026-11-06：应用更新检查独立开关（默认关闭，取消首次运行征询；
+        # 变更即时落盘 app_state.json 的 update_check_enabled）。原放在 AI 页，
+        # 与 AI 无关，随本次重做移到「关于」。
+        self.chk_update_check = ToggleSwitch(tr("settings.update_check_enabled"))
+        self.chk_update_check.setObjectName("chkUpdateCheck")
+        # 缺键（默认关闭）⇒ 不勾选；此处 setChecked 在 connect 之前，
+        # 不触发落盘（只有用户显式切换才写键）。
+        self.chk_update_check.setChecked(
+            _app_state.is_update_check_enabled() is True)
+        self.chk_update_check.toggled.connect(self._on_update_check_toggled)
+        sec_upd.add_row(self.chk_update_check)
+        self.btn_check_updates = QPushButton(tr("action.check_updates"))
+        self.btn_check_updates.clicked.connect(self.check_updates_requested)
+        row = QHBoxLayout()
+        row.addWidget(self.btn_check_updates)
+        row.addStretch(1)
+        sec_upd.body.addLayout(row)
+        lay.addWidget(sec_upd)
+        lay.addStretch(1)
+        return page
+
     def resizeEvent(self, event):  # noqa: N802 (Qt 命名)
         """H9：面板宽度变化时重算导航形态（离屏 show / resize 均投递本事件）。"""
         super().resizeEvent(event)
@@ -716,9 +824,9 @@ class SettingsDialog(QWidget):
         self._apply_general_narrow()
 
     def _apply_nav_mode(self) -> None:
-        """H9②：窄态 (<360) 隐藏 nav_list / 显示 nav_combo，并把 stack 交还
-        面板全部宽度（连主布局左右边距一并让出，否则两列表格尾部仍被右缘裁掉）；
-        宽态 (>=360) 恢复双栏、隐藏 combo 并还原边距。切换瞬间把三者索引对齐，
+        """H9②：紧凑态（< _NAV_WIDE_MIN）隐藏左导航 / 显示 nav_combo；
+        极窄态 (<360) 另把 stack 交还面板全部宽度（连主布局左右边距一并让出，
+        否则两列表格尾部仍被右缘裁掉）；宽态恢复双栏、隐藏 combo 并还原边距。切换瞬间把三者索引对齐，
         与 switch_to_tab 及下拉 / 列表点选路径共用同一份选中态（不分裂）。
         """
         combo = getattr(self, "nav_combo", None)  # 构造期首帧可能尚未就绪
@@ -738,12 +846,26 @@ class SettingsDialog(QWidget):
             root.setContentsMargins(
                 0 if narrow else m[0], m[1], 0 if narrow else m[2], m[3]
             )
-        self.nav_list.setVisible(not narrow)
-        combo.setVisible(narrow)
+            # 外壳留白（页列 + 卡片内边距）同步收放：极窄时全部归零
+            for col, _unused in getattr(self, "_shell_margins", ()):
+                if col.property("_wide_margins") is None:
+                    col.setProperty("_wide_margins", True)
+                    col._m = col.contentsMargins()
+                if narrow:
+                    col.setContentsMargins(0, 0, 0, 0)
+                else:
+                    col.setContentsMargins(col._m)
+            for sec in self.findChildren(SettingsSection):
+                sec.set_compact(narrow)
+        # 导航形态：宽（≥ _NAV_WIDE_MIN）= 左分组导航 + 搜索；否则 = 顶部下拉（紧凑）。
+        # 侧栏默认宽度远小于 _NAV_WIDE_MIN，故侧栏里走紧凑形态；面板被拉宽后自动变双栏。
+        compact = self.width() < self._NAV_WIDE_MIN
+        self.nav.setVisible(not compact)
+        combo.setVisible(compact)
         idx = self.stack.currentIndex()
         if idx >= 0:
-            if self.nav_list.currentRow() != idx:
-                self.nav_list.setCurrentRow(idx)
+            if self.nav.current_page() != idx:
+                self.nav.set_current_page(idx)
             if combo.currentIndex() != idx:
                 combo.blockSignals(True)
                 combo.setCurrentIndex(idx)
@@ -766,11 +888,11 @@ class SettingsDialog(QWidget):
             combo.setToolTip(caption if narrow else tip)
 
     def _on_nav_combo_changed(self, index: int) -> None:
-        """H9②：顶部下拉选中 → nav_list / stack 同步（三者不分裂）。"""
+        """H9②：顶部下拉选中 → nav / stack 同步（三者不分裂）。"""
         if index < 0:
             return
-        if self.nav_list.currentRow() != index:
-            self.nav_list.setCurrentRow(index)  # 触发 _on_nav_row_changed → stack
+        if self.nav.current_page() != index:
+            self.nav.set_current_page(index)  # 触发 _on_nav_page_changed → stack
         if self.stack.currentIndex() != index:
             self.stack.setCurrentIndex(index)
 
@@ -788,6 +910,10 @@ class SettingsDialog(QWidget):
             if ref is not None:
                 ref.cancel_requested = True
             th.wait(3000)
+        # 组件页的安装任务随面板关闭取消（.part 保留，可续传）
+        cp = getattr(self, "components_page", None)
+        if cp is not None:
+            cp.shutdown()
         # T-1022：模型下载任务同样随面板关闭取消（.part 保留，下次续传）
         mw = getattr(self, "_model_worker", None)
         if mw is not None and mw.isRunning():
@@ -801,8 +927,11 @@ class SettingsDialog(QWidget):
 
     def _build_general_tab(self) -> QWidget:
         tab = QWidget()
-        form = QFormLayout(tab)
-        form.setSpacing(10)
+        page_lay = QVBoxLayout(tab)
+        page_lay.setContentsMargins(0, 0, 0, 0)
+        page_lay.setSpacing(theme.TOKENS["spacing"]["md"])
+        form = _PageForm(page_lay)
+        form.section(tr("settings.section.analysis"))
 
         # F9（真机 GUI 审计）：撤下「启动时自动加载上次文件」「打开文件后
         # 自动播放」两个死开关——全仓无信号连接 / 无取值方法 / 无持久化，
@@ -810,7 +939,6 @@ class SettingsDialog(QWidget):
         # 选择「消除欺骗性 UI」而非接线（接线 = 新增功能，不属缺陷修复）。
 
         # 默认分析视图
-        form.addRow(QLabel(tr("settings.default_view")))
         self.cmb_default_view = QComboBox()
         self.cmb_default_view.addItem(tr("view.waveform"), "waveform")
         self.cmb_default_view.addItem(tr("view.fft"), "fft")
@@ -819,7 +947,7 @@ class SettingsDialog(QWidget):
         self.cmb_default_view.addItem(tr("view.formants"), "formants")
         self.cmb_default_view.addItem(tr("view.timbre"), "timbre")
         self.cmb_default_view.addItem(tr("view.spectrogram3d"), "spectrogram3d")
-        form.addRow("", self.cmb_default_view)
+        form.addRow(tr("settings.default_view"), self.cmb_default_view)
 
         # A4 参考频率（T-921）：音分/音名换算基准，clamp 400–480，可一键恢复 440
         # T-1047：改走三段式（名称/控件/单位）+ 范围线索（稀疏刻度 400/440/480）
@@ -957,8 +1085,9 @@ class SettingsDialog(QWidget):
         self._sync_a4_presets(self.spin_reference_hz.value())
 
         # REWORK-4：MCP 集成嵌入「通用」页（分组标题 + 控件块）
-        form.addRow(QLabel(tr("settings.tab.mcp")))
-        form.addRow("", self._build_mcp_tab())
+        form.section(tr("settings.tab.mcp"), tr("settings.section.mcp_desc"))
+        form.addRow(self._build_mcp_tab())
+        page_lay.addStretch(1)
 
         return tab
 
@@ -1000,28 +1129,31 @@ class SettingsDialog(QWidget):
     def _build_audio_device_tab(self) -> QWidget:
         tab = QWidget()
         layout = QVBoxLayout(tab)
-        layout.setSpacing(12)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(theme.TOKENS["spacing"]["md"])
 
         # --- 设备选择（输出 / 输入）---
-        dev_box = QWidget()
-        dev_form = QFormLayout(dev_box)
-        dev_form.setContentsMargins(0, 0, 0, 0)
-        dev_form.setSpacing(8)
-
+        sec_dev = SettingsSection(tr("settings.section.devices"))
         self.cmb_play_device = QComboBox()
         self._populate_playback_devices()
-        dev_form.addRow(tr("param.audio.output_device"), self.cmb_play_device)
-
+        sec_dev.add_row(SettingRow(tr("param.audio.output_device"),
+                                   self.cmb_play_device))
         self.cmb_record_device = QComboBox()
         self._populate_recording_devices()
-        dev_form.addRow(tr("param.audio.input_device"), self.cmb_record_device)
-
-        layout.addWidget(dev_box)
+        sec_dev.add_row(SettingRow(tr("param.audio.input_device"),
+                                   self.cmb_record_device))
+        # --- 刷新按钮 ---
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        self.btn_refresh_devices = QPushButton(tr("param.audio.refresh"))
+        self.btn_refresh_devices.clicked.connect(self._refresh_audio_devices)
+        btn_row.addWidget(self.btn_refresh_devices)
+        sec_dev.body.addLayout(btn_row)
+        layout.addWidget(sec_dev)
 
         # --- 参数区（T-1047 三段式：名称（上）/ 控件（中）/ 单位（下）+ 范围线索）---
-        lbl_params = QLabel(tr("param.audio.title"), tab)
-        lbl_params.setObjectName("paramName")
-        layout.addWidget(lbl_params)
+        sec_params = SettingsSection(tr("param.audio.title"))
+        layout.addWidget(sec_params)
 
         self.cmb_play_channels = QComboBox()
         self.cmb_play_channels.addItem(f"{tr('param.opt.mono')} (Mono)", 1)
@@ -1067,15 +1199,7 @@ class SettingsDialog(QWidget):
             (tr("param.name.sample_format"), self.cmb_sample_format,
              tr("param.unit.bit"), ((16.0, "16"), (24.0, None), (32.0, "32"))),
         ], columns=2, parent=tab)
-        layout.addWidget(self.param_group_audio)
-
-        # --- 刷新按钮 ---
-        btn_row = QHBoxLayout()
-        btn_row.addStretch()
-        self.btn_refresh_devices = QPushButton(tr("param.audio.refresh"))
-        self.btn_refresh_devices.clicked.connect(self._refresh_audio_devices)
-        btn_row.addWidget(self.btn_refresh_devices)
-        layout.addLayout(btn_row)
+        sec_params.add_row(self.param_group_audio)
 
         layout.addStretch()
         return tab
@@ -1130,10 +1254,19 @@ class SettingsDialog(QWidget):
         """
         tab = QWidget()
         root = QVBoxLayout(tab)
-        root.setSpacing(4)
-        root.setContentsMargins(8, 8, 8, 8)
+        root.setSpacing(theme.TOKENS["spacing"]["md"])
+        root.setContentsMargins(0, 0, 0, 0)
+        root_outer = root                      # 三档 + 选项各自一张卡片
 
         source = self._ai_source_from_config()
+
+        # T-1033 P3：分组标题改走共用构件 SectionHeader（h3 + 8 上间距，ARCH §五-2）
+        from acouscope.ui.widgets.panels.section_header import SectionHeader
+
+        sec_b = SettingsSection()
+        root_outer.addWidget(sec_b)
+        root = sec_b.body
+        root.addWidget(SectionHeader(tr("settings.ai_source")))
 
         # ---- T-1022 §7：硬件探测结论（芯片 / 内存 / 磁盘可用；只读规格）----
         self.lbl_ai_probe = QLabel()
@@ -1141,11 +1274,6 @@ class SettingsDialog(QWidget):
         self.lbl_ai_probe.setWordWrap(True)
         root.addWidget(self.lbl_ai_probe)
         self._refresh_ai_probe_line()
-
-        # T-1033 P3：分组标题改走共用构件 SectionHeader（h3 + 8 上间距，ARCH §五-2）
-        from acouscope.ui.widgets.panels.section_header import SectionHeader
-
-        root.addWidget(SectionHeader(tr("settings.ai_source")))
 
         # ---- 档 1：内置模型（推荐）----
         self.rbtn_ai_builtin = QRadioButton(
@@ -1184,20 +1312,6 @@ class SettingsDialog(QWidget):
         self.prog_engine.setTextVisible(False)
         lay_eng.addWidget(self.prog_engine)
         root.addWidget(self.grp_engine_state)
-
-        # C·2026-11-06：应用更新检查独立开关（默认关闭，取消首次运行征询；
-        # 用户想要就去设置里打开；紧邻上方「本地模型版本」区之后；变更即时落盘
-        # app_state.json 的 update_check_enabled）
-        from acouscope import state as _app_state
-
-        self.chk_update_check = QCheckBox(tr("settings.update_check_enabled"))
-        self.chk_update_check.setObjectName("chkUpdateCheck")
-        # 缺键（默认关闭）⇒ 不勾选；此处 setChecked 在 connect 之前，
-        # 不触发落盘（只有用户显式切换才写键）。
-        self.chk_update_check.setChecked(
-            _app_state.is_update_check_enabled() is True)
-        self.chk_update_check.toggled.connect(self._on_update_check_toggled)
-        root.addWidget(self.chk_update_check)
 
         # T-1047：状态点（LED 式）+ 只读状态行（§五-4：小圆点令牌色，禁拟物）
         status_text, ready = self._builtin_status()
@@ -1244,6 +1358,9 @@ class SettingsDialog(QWidget):
         self._refresh_ai_models()
 
         # ---- 档 2：本地部署的模型 ----
+        sec_s = SettingsSection()
+        root_outer.addWidget(sec_s)
+        root = sec_s.body
         self.rbtn_ai_self = QRadioButton(tr("settings.self_hosted"))
         self.rbtn_ai_self.setChecked(source == "self_hosted")
         self.rbtn_ai_self.toggled.connect(self._on_ai_source_changed)
@@ -1266,9 +1383,17 @@ class SettingsDialog(QWidget):
         root.addWidget(self.grp_ai_self_fields)
 
         # ---- 档 3：云端服务商 ----
+        sec_c = SettingsSection()
+        root_outer.addWidget(sec_c)
+        root = sec_c.body
         self.rbtn_ai_cloud = QRadioButton(tr("settings.cloud"))
         self.rbtn_ai_cloud.setChecked(source == "cloud")
         self.rbtn_ai_cloud.toggled.connect(self._on_ai_source_changed)
+        # 三档分处不同卡片（父控件不同），Qt 的自动互斥只管同父的兄弟，
+        # 故显式放进同一个 QButtonGroup 保证单选
+        self._ai_source_group = QButtonGroup(self)
+        for _rb in (self.rbtn_ai_builtin, self.rbtn_ai_self, self.rbtn_ai_cloud):
+            self._ai_source_group.addButton(_rb)
         root.addWidget(self.rbtn_ai_cloud)
         lbl_cloud_hint = QLabel(tr("settings.cloud_hint"))
         root.addWidget(lbl_cloud_hint)
@@ -1298,11 +1423,13 @@ class SettingsDialog(QWidget):
         self._prefill_from_legacy()
 
         # 发送图像开关（既有键 send_image，语义不变）
-        self.chk_image = QCheckBox(tr("settings.ai_image"))
+        sec_o = SettingsSection(tr("settings.section.ai_options"))
+        root_outer.addWidget(sec_o)
+        self.chk_image = ToggleSwitch(tr("settings.ai_image"))
         self.chk_image.setChecked(bool(self._ai.get("send_image", True)))
-        root.addWidget(self.chk_image)
+        sec_o.add_row(self.chk_image)
 
-        root.addStretch(1)
+        root_outer.addStretch(1)
         self._update_source_fields_visibility()
         return tab
 
@@ -1742,8 +1869,11 @@ class SettingsDialog(QWidget):
 
     def _build_interface_tab(self) -> QWidget:
         tab = QWidget()
-        form = QFormLayout(tab)
-        form.setSpacing(10)
+        page_lay = QVBoxLayout(tab)
+        page_lay.setContentsMargins(0, 0, 0, 0)
+        page_lay.setSpacing(theme.TOKENS["spacing"]["md"])
+        form = _PageForm(page_lay)
+        form.section(tr("settings.section.language_theme"))
 
         # 语言选择
         self.cmb_language = QComboBox()
@@ -1751,7 +1881,8 @@ class SettingsDialog(QWidget):
             self.cmb_language.addItem(name, code)
             if code == self._lang:
                 self.cmb_language.setCurrentIndex(self.cmb_language.count() - 1)
-        form.addRow(tr("settings.language"), self.cmb_language)
+        form.sec.add_row(SettingRow(tr("settings.language"), self.cmb_language,
+                                    hint=tr("settings.lang_hint")))
 
         # 主题（跟随系统 + 9 套配色；切换即时预览生效，确定后持久化）
         # T-1031 曝光收敛：展示分组——主区 3 项（跟随系统/深色/浅色）+ 次级区「更多配色」；
@@ -1781,6 +1912,8 @@ class SettingsDialog(QWidget):
         self.cmb_theme.currentIndexChanged.connect(
             lambda i: apply_theme(self.cmb_theme.itemData(i)))
         form.addRow(tr("settings.theme"), self.cmb_theme)
+
+        form.section(tr("settings.section.icons_text"))
 
         # T-1001：图标风格（三套脚本派生 + generic 兜底；切换即预览，应用才持久化）
         from acouscope.ui.theme import (
@@ -1829,29 +1962,10 @@ class SettingsDialog(QWidget):
         ])
         form.addRow(self.param_group_interface)
 
-        # 显示网格
-        self.chk_show_grid = QCheckBox("显示图表网格")
-        self.chk_show_grid.setChecked(True)
-        form.addRow("", self.chk_show_grid)
+        # 注：原「显示图表网格」「启用界面动画」两个开关全仓无取值、无持久化、
+        # 无任何读取方（勾选后无效果），属欺骗性控件，随本次重做撤下。
 
-        # 动画效果
-        self.chk_animations = QCheckBox("启用界面动画")
-        self.chk_animations.setChecked(True)
-        form.addRow("", self.chk_animations)
-
-        hint = QLabel(tr("settings.lang_hint"))
-        from acouscope.ui.theme import TOKENS, style_when_theme
-
-        # T-1033 P6：字号改走 TOKENS.typography.body_sm（禁字面 px）
-        style_when_theme(
-            hint,
-            lambda c: (
-                f"color: {c['sub']}; "
-                f"font-size: {TOKENS['typography']['body_sm']}px;"
-            ),
-        )
-        hint.setWordWrap(True)
-        form.addRow("", hint)
+        page_lay.addStretch(1)
 
         return tab
 
@@ -1920,6 +2034,12 @@ class SettingsDialog(QWidget):
     # MCP（模型上下文协议）设置页与持久化
     # ------------------------------------------------------------------
 
+    def _build_components_tab(self) -> QWidget:
+        """「组件与模型」页：可选依赖的按需安装 / 删除（见 components_page）。"""
+        from acouscope.ui.widgets.components_page import ComponentsPage
+        self.components_page = ComponentsPage()
+        return self.components_page
+
     def _build_mcp_tab(self) -> QWidget:
         """MCP 集成设置页：启用开关、白名单根目录、输出目录、就绪检查、复制 Host 配置。"""
         from PyQt6.QtWidgets import QSizePolicy
@@ -1929,36 +2049,27 @@ class SettingsDialog(QWidget):
         tab.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         tab.setMinimumWidth(0)
         layout = QVBoxLayout(tab)
-        form = QFormLayout()
-        form.setSpacing(10)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(theme.TOKENS["spacing"]["sm"])
 
-        self.chk_mcp_enabled = QCheckBox(tr("settings.mcp.enable"))
+        self.chk_mcp_enabled = ToggleSwitch(tr("settings.mcp.enable"))
         self.chk_mcp_enabled.setObjectName("mcpEnabled")
-        self.chk_mcp_enabled.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.chk_mcp_enabled.setChecked(self._mcp_enabled)
-        form.addRow("", self.chk_mcp_enabled)
+        layout.addWidget(self.chk_mcp_enabled)
 
-        roots_label = QLabel(tr("settings.mcp.roots_hint"))
-        roots_label.setWordWrap(True)
-        roots_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.edit_mcp_roots = QLineEdit()
         self.edit_mcp_roots.setObjectName("mcpAllowedRoots")
-        self.edit_mcp_roots.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.edit_mcp_roots.setMinimumWidth(0)
         self.edit_mcp_roots.setText(self._mcp_roots)
-        form.addRow(tr("settings.mcp.title"), self.edit_mcp_roots)
-        form.addRow("", roots_label)
+        layout.addWidget(SettingRow(tr("settings.mcp.title"), self.edit_mcp_roots,
+                                    hint=tr("settings.mcp.roots_hint"), wide=True))
 
-        out_label = QLabel(tr("settings.mcp.out_hint"))
-        out_label.setWordWrap(True)
-        out_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.edit_mcp_out = QLineEdit()
         self.edit_mcp_out.setObjectName("mcpOutDir")
-        self.edit_mcp_out.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.edit_mcp_out.setMinimumWidth(0)
         self.edit_mcp_out.setText(self._mcp_out)
-        form.addRow(tr("settings.mcp.out_hint"), self.edit_mcp_out)
-        form.addRow("", out_label)
+        layout.addWidget(SettingRow(tr("settings.mcp.out_hint"), self.edit_mcp_out,
+                                    wide=True))
 
         btn_row = QHBoxLayout()
         self.btn_mcp_check = QPushButton(tr("settings.mcp.check"))
@@ -1973,15 +2084,13 @@ class SettingsDialog(QWidget):
         self.btn_mcp_copy.clicked.connect(self._on_mcp_copy)
         btn_row.addWidget(self.btn_mcp_copy)
         btn_row.addStretch()
-
-        form.addRow("", btn_row)
+        layout.addLayout(btn_row)
 
         self.lbl_mcp_status = QLabel("")
         self.lbl_mcp_status.setObjectName("mcpStatus")
+        self.lbl_mcp_status.setWordWrap(True)
         self.lbl_mcp_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        form.addRow("", self.lbl_mcp_status)
-
-        layout.addLayout(form)
+        layout.addWidget(self.lbl_mcp_status)
         return tab
 
     def _on_mcp_check(self):
@@ -2052,8 +2161,11 @@ class SettingsDialog(QWidget):
 
     def _build_export_tab(self) -> QWidget:
         tab = QWidget()
-        form = QFormLayout(tab)
-        form.setSpacing(10)
+        page_lay = QVBoxLayout(tab)
+        page_lay.setContentsMargins(0, 0, 0, 0)
+        page_lay.setSpacing(theme.TOKENS["spacing"]["md"])
+        form = _PageForm(page_lay)
+        form.section(tr("settings.section.export_defaults"))
 
         self.cmb_format = QComboBox()
         for key, _ in FORMATS:
@@ -2075,6 +2187,7 @@ class SettingsDialog(QWidget):
              ((150.0, "150"), (300.0, None), (600.0, "600"), (1200.0, "1200"))),
         ])
         form.addRow(self.param_group_export)
+        page_lay.addStretch(1)
 
         return tab
 
@@ -2084,8 +2197,11 @@ class SettingsDialog(QWidget):
 
     def _build_shortcuts_tab(self) -> QWidget:
         tab = QWidget()
-        layout = QVBoxLayout(tab)
-        layout.setSpacing(8)
+        page_lay = QVBoxLayout(tab)
+        page_lay.setContentsMargins(0, 0, 0, 0)
+        sec_keys = SettingsSection(tr("settings.section.shortcuts"))
+        page_lay.addWidget(sec_keys)
+        layout = sec_keys.body
 
         # 分类选择
         cat_row = QHBoxLayout()
@@ -2103,7 +2219,7 @@ class SettingsDialog(QWidget):
         cat_row.addStretch()
 
         # 重置按钮
-        self.btn_reset_shortcut = QPushButton("恢复默认")
+        self.btn_reset_shortcut = QPushButton(tr("settings.shortcut.reset"))
         self.btn_reset_shortcut.clicked.connect(self._reset_selected_shortcut)
         cat_row.addWidget(self.btn_reset_shortcut)
 
@@ -2113,7 +2229,8 @@ class SettingsDialog(QWidget):
         # 第三列在 ~430pt 侧栏下会被整列裁掉（「快捷键」只剩 L / Shift / Ctrl-…）。
         # 列宽策略：0 列吃掉余量、1 列按内容收紧；禁横向滚动条（截断靠 tooltip 兜）。
         self.shortcut_table = QTableWidget(0, 2)
-        self.shortcut_table.setHorizontalHeaderLabels(["功能", "快捷键"])
+        self.shortcut_table.setHorizontalHeaderLabels(
+            [tr("settings.shortcut.col_action"), tr("settings.shortcut.col_key")])
         self.shortcut_table.horizontalHeader().setSectionResizeMode(
             0, QHeaderView.ResizeMode.Stretch
         )
@@ -2157,7 +2274,7 @@ class SettingsDialog(QWidget):
         layout.addWidget(hint)
 
         # 延迟加载（等主窗口注册完快捷键）
-        QTimer.singleShot(0, self._load_shortcuts)
+        call_later(self, 0, self._load_shortcuts)
 
         return tab
 
@@ -2233,7 +2350,8 @@ class SettingsDialog(QWidget):
             if seq.isEmpty():
                 raise ValueError("empty")
         except Exception:
-            show_toast(self, f"「{new_key}」不是有效的快捷键。", level="warning")
+            show_toast(self, tr("settings.shortcut.invalid").format(key=new_key),
+                       level="warning")
             # 恢复原值
             try:
                 from acouscope.ui.shortcuts import ShortcutManager
@@ -2262,9 +2380,10 @@ class SettingsDialog(QWidget):
                     label_item.text() if label_item is not None else "",
                     new_key,
                 )
-                show_toast(self, f"快捷键已更新为：{new_key}", level="success")
+                show_toast(self, tr("settings.shortcut.updated").format(key=new_key),
+                           level="success")
             else:
-                show_toast(self, "无法修改该快捷键。", level="warning")
+                show_toast(self, tr("settings.shortcut.cannot_change"), level="warning")
         except Exception as e:
             show_toast(self, str(e), level="warning")
 
@@ -2296,7 +2415,7 @@ class SettingsDialog(QWidget):
                             e.current_key,
                         )
                         break
-                show_toast(self, "快捷键已恢复为默认值。", level="success")
+                show_toast(self, tr("settings.shortcut.reset_done"), level="success")
         except Exception as e:
             show_toast(self, str(e), level="warning")
 
@@ -2358,7 +2477,8 @@ class SettingsDialog(QWidget):
         """切换到指定设置页（T-1013 两栏：左导航选中 + 右内容栈同步）。
 
         Args:
-            tab_name: "general", "audio", "ai", "interface", "shortcuts", "export"
+            tab_name: "general", "audio", "ai", "interface", "shortcuts", "export",
+            "components", "about"
         """
         tab_map = {
             "general": 0,
@@ -2367,20 +2487,22 @@ class SettingsDialog(QWidget):
             "interface": 3,
             "shortcuts": 4,
             "export": 5,
+            "components": 6,
+            "about": 7,
         }
         idx = tab_map.get(tab_name, 0)
-        if idx != self.nav_list.currentRow():
-            self.nav_list.setCurrentRow(idx)  # 触发 _on_nav_row_changed 同步
+        if idx != self.nav.current_page():
+            self.nav.set_current_page(idx)  # 触发 _on_nav_page_changed 同步
         self.stack.setCurrentIndex(idx)
-        # H9：顶部下拉同索引（含 nav_list 未变化路径），三者不分裂
+        # H9：顶部下拉同索引（含导航未变化路径），三者不分裂
         combo = getattr(self, "nav_combo", None)
         if combo is not None and combo.currentIndex() != idx:
             combo.blockSignals(True)
             combo.setCurrentIndex(idx)
             combo.blockSignals(False)
 
-    def _on_nav_row_changed(self, row: int) -> None:
-        """左导航选中行 → 右内容页栈切换（T-1013）；H9 同步顶部下拉。"""
+    def _on_nav_page_changed(self, row: int) -> None:
+        """左导航选中页 → 右内容页栈切换（T-1013）；H9 同步顶部下拉。"""
         if 0 <= row < self.stack.count():
             self.stack.setCurrentIndex(row)
         combo = getattr(self, "nav_combo", None)  # 构造期本槽先于 combo 就绪

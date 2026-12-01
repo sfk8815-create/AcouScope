@@ -16,6 +16,8 @@ _PAD = 10.0           # 左右内边距
 _SCROLL_SPEED = 48.0  # 跑马灯速度 px/s
 _CLOSE_RESERVE = 20   # 右侧 × 关闭钮占位（从最大宽另加，不挤压跑马灯可视宽度）
 _CLOSE_SIZE = 16      # × 钮边长
+#: 被挤到这个宽度以下就整条不画（只剩「:md/(」「提示」这类残片，没有意义）
+_MIN_USEFUL_W = int(_CHAR_W * 10 + _PAD * 2) + _CLOSE_RESERVE
 
 
 class TipBar(QWidget):
@@ -208,7 +210,15 @@ class TipBar(QWidget):
     # 绘制
     # ------------------------------------------------------------------
 
+    def too_narrow(self) -> bool:
+        return self.width() < _MIN_USEFUL_W
+
     def paintEvent(self, event):
+        if self.too_narrow():
+            self.btn_close.setVisible(False)
+            return
+        if self._text and self.btn_close.isHidden():
+            self.btn_close.setVisible(True)
         from acouscope.ui.theme import colors
 
         c = colors()

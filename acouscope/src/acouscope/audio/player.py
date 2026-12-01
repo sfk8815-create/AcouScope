@@ -145,6 +145,12 @@ class AudioPlayer:
         if not self._init_backend():
             return
 
+        # 播放头已在末尾（上次播完 / 用户拖到最后）：从头开始，
+        # 否则播放线程一启动就因「无剩余样本」立刻结束，按钮闪一下又弹回
+        with self._lock:
+            if self._position >= len(self._data) - 1:
+                self._position = 0
+
         if self._is_paused:
             self._is_paused = False
             self._is_playing = True

@@ -85,21 +85,25 @@ def test_right_content_default_inspector_expanded(window):
     assert not hasattr(window, "right_tabs")
 
 
-def test_settings_route_lazy_build_and_expand(window):
-    """设置入口（action_settings/ribbon ⚙）→ 懒构建并切到左栏设置内容 + 展开。"""
+def test_settings_route_lazy_build_opens_standalone_window(window):
+    """设置入口（action_settings / ribbon ⚙）→ 懒构建并打开独立顶层窗口；
+    不占左栏页、不展开左栏；再次进入复用同一实例；关闭 = 隐藏。"""
     assert window.left_panel.is_collapsed()
+    page_before = window.left_content.currentIndex()
     window.action_settings.trigger()
-    assert isinstance(window._settings_panel, SettingsDialog)
-    assert window._settings_placeholder is None
-    assert window.left_content.currentWidget() is window._settings_panel
-    assert not window.left_panel.is_collapsed()
-    # 折叠左栏后入口重入 → 自动展开（实例不再重建；批1b 设置页入口为 ribbon 置底 ⚙）
     panel = window._settings_panel
-    window.left_panel.set_collapsed(True)
+    assert isinstance(panel, SettingsDialog)
+    assert panel.isWindow() and panel.isVisible()
+    assert window.left_panel.is_collapsed()                # 左栏不动
+    assert window.left_content.currentIndex() == page_before
+    assert window.left_content.indexOf(panel) == -1        # 不在侧栏里
+    # 关闭 → 隐藏；ribbon ⚙ 再开 → 同一实例
+    panel.close()
+    assert not panel.isVisible()
     window.ribbon_btn_settings.click()
-    assert window._settings_panel is panel
-    assert not window.left_panel.is_collapsed()
-    assert window.left_content.currentWidget() is window._settings_panel
+    assert window._settings_panel is panel and panel.isVisible()
+    assert window.ribbon_btn_settings.isChecked() is False  # 入口是「打开」，不常亮
+    panel.close()
     # 文件图标 → 切回文件内容（无 tab 条）
     window.btn_header_files.click()
     assert window.left_content.currentWidget() is window.file_browser
