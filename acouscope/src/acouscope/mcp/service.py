@@ -342,6 +342,18 @@ def build_host_config() -> dict:
             break
         pkg_dir = pkg_dir.parent
 
+    # 打包版（PyInstaller）：sys.executable 即 .app 内主程序，不支持 `-m`，
+    # 改由入口开关 `--mcp-server` 进入 stdio 服务模式，且无需 PYTHONPATH。
+    if getattr(sys, "frozen", False):
+        return {
+            "mcpServers": {
+                "acouscope": {
+                    "command": sys.executable,
+                    "args": ["--mcp-server"],
+                }
+            }
+        }
+
     return {
         "mcpServers": {
             "acouscope": {

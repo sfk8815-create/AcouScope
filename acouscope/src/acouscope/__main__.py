@@ -10,6 +10,9 @@ from acouscope.utils.qt_translation import install_qt_translation
 
 _log = get_logger("main")
 
+# 命令行开关：以 MCP stdio 服务方式运行（供打包后的 .app 被 AI 客户端调用）
+MCP_SERVER_FLAG = "--mcp-server"
+
 # 预热延后秒数：不与冷启动窗口争核（T-901b 有意设计，改动需真机 profile 另议）
 MATPLOTLIB_WARM_DELAY_S = 8.0
 
@@ -35,6 +38,14 @@ def main():
     src_path = Path(__file__).parent.parent.parent
     if str(src_path) not in sys.path:
         sys.path.insert(0, str(src_path))
+
+    # MCP 服务模式：AI 客户端以 `AcouScope --mcp-server` 拉起 stdio 服务。
+    # 须早于单实例守卫与任何 Qt 导入（不开窗口、不占单实例锁、stdout 只走 RPC）。
+    if MCP_SERVER_FLAG in sys.argv[1:]:
+        from acouscope.mcp_server import main as mcp_main
+
+        mcp_main()
+        return
 
     # 单实例守卫（T-1029）：早于 AppController / QApplication
     from acouscope.utils.single_instance import try_acquire
